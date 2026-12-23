@@ -1,0 +1,124 @@
+# =============================================================================
+# Bridge base package — standalone glue for the XVF3800 voice satellite.
+#
+# The satellite runs WITHOUT Home Assistant at runtime: no `api:` section, no
+# HA actions, no HA events. This package
+#   - declares the external components (XVF3800 DSP, AIC3104 codec, decimator
+#     and our va_bridge component),
+#   - removes the `api:` block that the satellite core (core/base.yaml) brings
+#     along (!remove instead of deleting the core package),
+#   - provides the small pieces the hardware package expects: notification
+#     sounds, the mute/wake sound switches and the `play_sound` script.
+#
+# Included after the core base package and the hardware package.
+# =============================================================================
+
+external_components:
+  # XVF3800 DSP + AIC3104 codec drivers.
+  - source:
+      type: git
+      url: https://github.com/formatBCE/Respeaker-XVF3800-ESPHome-integration
+      ref: ${respeaker_ref}
+    components:
+      - respeaker_xvf3800
+      - aic3104
+    refresh: 0s
+  # The decimator microphone (16 kHz downsample of the 48 kHz I2S input).
+  - source:
+      type: git
+      url: https://github.com/formatBCE/Respeaker-Lite-ESPHome-integration
+      ref: ${respeaker_lite_ref}
+    components:
+      - decimator
+    refresh: 0s
+  # Our bridge component (WebSocket satellite link). Points at this repository.
+  - source:
+      type: git
+      url: ${voice_assistant_repo}
+      ref: ${voice_assistant_ref}
+    components:
+      - va_bridge
+    refresh: 0s
+
+# The satellite core brings an `api:` block (Home Assistant native API).
+# The bridge satellite must not talk to Home Assistant at runtime.
+api: !remove
+
+# --- Notification sounds (CC BY 4.0, from the Respeaker core repo) ----------
+audio_file:
+  - id: wake_word_triggered_sound
+    file: https://raw.githubusercontent.com/formatBCE/Respeaker-ESPHome-integration/${satellite_core_ref}/sounds/wake_word_triggered.opus
+  - id: mute_switch_on_sound
+    file: https://raw.githubusercontent.com/formatBCE/Respeaker-ESPHome-integration/${satellite_core_ref}/sounds/mute_switch_on.opus
+  - id: mute_switch_off_sound
+    file: https://raw.githubusercontent.com/formatBCE/Respeaker-ESPHome-integration/${satellite_core_ref}/sounds/mute_switch_off.opus
+  - id: factory_reset_initiated_sound
+    file: https://raw.githubusercontent.com/formatBCE/Respeaker-ESPHome-integration/${satellite_core_ref}/sounds/factory_reset_initiated.opus
+  - id: factory_reset_cancelled_sound
+    file: https://raw.githubusercontent.com/formatBCE/Respeaker-ESPHome-integration/${satellite_core_ref}/sounds/factory_reset_cancelled.opus
+  - id: factory_reset_confirmed_sound
+    file: https://raw.githubusercontent.com/formatBCE/Respeaker-ESPHome-integration/${satellite_core_ref}/sounds/factory_reset_confirmed.opus
+
+# Minimal local media player for the notification sounds (announcements only;
+# no music sources, no Sendspin, no Home Assistant involvement).
+media_source:
+  - platform: audio_file
+    id: audio_file_announcement_source
+
+media_player:
+  - platform: speaker_source
+    id: external_media_player
+    name: "Media Player"
+    announcement_pipeline:
+      format: FLAC
+      num_channels: 1
+      sample_rate: 48000
+      speaker: announcement_resampling_speaker
+      sources:
+        - audio_file_announcement_source
+
+switch:
+  - platform: template
+    id: mute_sound
+    name: "Mute sound"
+    icon: "mdi:volume-off"
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+  - platform: template
+    id: wake_sound
+    name: "Wake sound"
+    icon: "mdi:volume-high"
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+
+script:
+  # Hook run after a wake word started a session. Empty here; extend it with
+  # `- id: !extend wake_word_start_hook` in your own package (e.g. for beam
+  # lock, like the base repo's voice-assistant.yaml does).
+  - id: wake_word_start_hook
+    then: []
+
+  # Plays one of the audio_file sounds as an announcement.
+  # `sound_file` is the audio_file id as a string (e.g. "wake_word_triggered_sound").
+  - id: play_sound
+    parameters:
+      priority: bool
+      sound_file: string
+    then:
+      - if:
+          condition:
+            lambda: return priority;
+          then:
+            - media_player.stop:
+                id: external_media_player
+                announcement: true
+      - lambda: |-
+          if ((id(external_media_player).state != media_player::MediaPlayerState::MEDIA_PLAYER_STATE_ANNOUNCING) || priority) {
+            id(external_media_player)
+              ->make_call()
+              .set_media_url("audio-file://" + sound_file)
+              .set_announcement(true)
+              .perform();
+          }

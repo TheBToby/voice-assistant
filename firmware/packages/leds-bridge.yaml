@@ -1,0 +1,121 @@
+# =============================================================================
+# LED ring package for the bridge satellite (standalone replacement for the
+# base repo's leds.yaml, which is coupled to the Home Assistant api component,
+# timers and the HA media player and therefore cannot be included without HA).
+#
+# The 12-LED ring of the XVF3800 is written over I2C via
+# `id(respeaker).set_led_ring(uint32_t colors[12])`, one 0xRRGGBB value per LED.
+#
+# States (driven by the `voice_assistant_phase` global that bridge.yaml sets
+# from the bridge phase messages):
+#   idle       -> ${led_color_idle}
+#   listening  -> ${led_color_listening}
+#   thinking   -> ${led_color_thinking}
+#   speaking   -> ${led_color_speaking}
+#   error      -> ${led_color_error}, blinking
+#   WiFi lost  -> ${led_color_error}
+#   muted      -> ${led_color_error} on ${mic_mute_leds}
+#
+# All colors and the brightness are substitutions: adjust them in the device
+# YAML without touching this file.
+# =============================================================================
+
+substitutions:
+  led_brightness: "0.35"           # master brightness 0.0 - 1.0
+  led_color_idle: "0x001028"       # dim blue
+  led_color_listening: "0x0055FF"  # blue
+  led_color_thinking: "0xFF9900"   # amber
+  led_color_speaking: "0x00CC66"   # green
+  led_color_error: "0xFF0000"      # red
+  led_color_off: "0x000000"
+  mic_mute_leds: "1, 4, 7, 10"     # ring positions that turn red while muted
+
+globals:
+  - id: led_error_blink_on
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+
+script:
+  # Sets the whole ring to one color (0xRRGGBB), scaled by led_brightness.
+  - id: led_show
+    parameters:
+      color: int
+    then:
+      - lambda: |-
+          uint32_t c = (uint32_t) color;
+          float b = ${led_brightness};
+          uint8_t r = (uint8_t) (((c >> 16) & 0xFF) * b);
+          uint8_t g = (uint8_t) (((c >> 8) & 0xFF) * b);
+          uint8_t bl = (uint8_t) ((c & 0xFF) * b);
+          uint32_t pixel = ((uint32_t) r << 16) | ((uint32_t) g << 8) | (uint32_t) bl;
+          uint32_t colors[12];
+          for (int i = 0; i < 12; i++) colors[i] = pixel;
+          id(respeaker).set_led_ring(colors);
+
+  # LED dispatcher: called on every state change (bridge phase messages, mute
+  # switch, WiFi connect/disconnect, boot).
+  - id: control_leds
+    mode: single
+    then:
+      - lambda: |-
+          float b = ${led_brightness};
+          uint32_t colors[12] = {0};
+
+          if (id(mic_mute_switch).state && !id(respeaker).is_failed()) {
+            // Muted: red on the configured ring positions only.
+            constexpr int MUTE_LEDS[] = {${mic_mute_leds}};
+            uint32_t c = ${led_color_error};
+            uint8_t r = (uint8_t) (((c >> 16) & 0xFF) * b);
+            uint8_t g = (uint8_t) (((c >> 8) & 0xFF) * b);
+            uint8_t bl = (uint8_t) ((c & 0xFF) * b);
+            uint32_t pixel = ((uint32_t) r << 16) | ((uint32_t) g << 8) | (uint32_t) bl;
+            for (int i : MUTE_LEDS) colors[i] = pixel;
+            id(respeaker).set_led_ring(colors);
+            return;
+          }
+
+          uint32_t c = ${led_color_idle};
+          if (id(respeaker).is_failed() || !id(wifi_id).is_connected()) {
+            c = ${led_color_error};
+          } else {
+            int phase = id(voice_assistant_phase);
+            if (phase == ${voice_assist_listening_for_command_phase_id} ||
+                phase == ${voice_assist_waiting_for_command_phase_id}) {
+              c = ${led_color_listening};
+            } else if (phase == ${voice_assist_thinking_phase_id}) {
+              c = ${led_color_thinking};
+            } else if (phase == ${voice_assist_replying_phase_id}) {
+              c = ${led_color_speaking};
+            } else if (phase == ${voice_assist_error_phase_id} ||
+                       phase == ${voice_assist_not_ready_phase_id}) {
+              c = ${led_color_error};
+            }
+          }
+          uint8_t r = (uint8_t) (((c >> 16) & 0xFF) * b);
+          uint8_t g = (uint8_t) (((c >> 8) & 0xFF) * b);
+          uint8_t bl = (uint8_t) ((c & 0xFF) * b);
+          uint32_t pixel = ((uint32_t) r << 16) | ((uint32_t) g << 8) | (uint32_t) bl;
+          for (int i = 0; i < 12; i++) colors[i] = pixel;
+          id(respeaker).set_led_ring(colors);
+
+# Error state blinks; every other state is static.
+interval:
+  - interval: 500ms
+    then:
+      - if:
+          condition:
+            lambda: return id(voice_assistant_phase) == ${voice_assist_error_phase_id};
+          then:
+            - lambda: id(led_error_blink_on) = !id(led_error_blink_on);
+            - if:
+                condition:
+                  lambda: return id(led_error_blink_on);
+                then:
+                  - script.execute:
+                      id: led_show
+                      color: !lambda return ${led_color_error};
+                else:
+                  - script.execute:
+                      id: led_show
+                      color: !lambda return ${led_color_off};

@@ -1,0 +1,64 @@
+# =============================================================================
+# Bridge wake word handler.
+#
+# Mirrors the base repo's pipecat-wake.yaml pattern: the wake word handler
+# lives in its own file and must be included AFTER bridge.yaml (which defines
+# the micro_wake_word engine and the va_bridge component). Include both files
+# or the device will not react to wake words.
+#
+# Behavior:
+#   - muted microphone          -> detection ignored
+#   - detection within ${wake_debounce_ms} of the previous one -> ignored
+#     (microWakeWord keeps running after a detection and one utterance can
+#     fire a second detection ~150 ms later)
+#   - session already running   -> the wake word stops the session
+#   - otherwise                 -> wake sound (if enabled) + va_bridge.start
+# =============================================================================
+
+globals:
+  - id: last_wake_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+
+micro_wake_word:
+  on_wake_word_detected:
+    - if:
+        condition:
+          switch.is_off: mic_mute_switch
+        then:
+          - if:
+              condition:
+                lambda: |-
+                  uint32_t now = millis();
+                  if (id(last_wake_ms) != 0 && now - id(last_wake_ms) < ${wake_debounce_ms}) {
+                    return false;
+                  }
+                  id(last_wake_ms) = now;
+                  return true;
+              then:
+                - if:
+                    condition:
+                      va_bridge.connected: bridge_va
+                    then:
+                      # Wake word during a running session: stop it.
+                      - logger.log:
+                          level: INFO
+                          format: "Wake word: stopping the running session"
+                      - va_bridge.stop: bridge_va
+                    else:
+                      - if:
+                          condition:
+                            switch.is_on: wake_sound
+                          then:
+                            - script.execute:
+                                id: play_sound
+                                priority: true
+                                sound_file: "wake_word_triggered_sound"
+                            - delay: 300ms
+                      - va_bridge.start: bridge_va
+                      - script.execute: wake_word_start_hook
+        else:
+          - logger.log:
+              level: INFO
+              format: "Wake word ignored: microphone is muted"

@@ -1,0 +1,202 @@
+# =============================================================================
+# reSpeaker XVF3800 + XIAO ESP32-S3 — voice satellite for the
+# self-hosted voice-assistant bridge (Mistral agent backend).
+#
+# This is the ONE file you keep in the Home Assistant ESPHome Device Builder.
+# All practice-relevant settings are substitutions at the top — edit them
+# here, no package files need to be touched. Build & flash (OTA) directly
+# from the builder.
+#
+# Before the first build:
+#   1. Push this repository to GitHub and set `voice_assistant_repo` below
+#      to your fork (the packages and the va_bridge component are loaded
+#      from there at compile time).
+#   2. Create `secrets.yaml` next to this file (see secrets.yaml.example)
+#      with your WiFi credentials, OTA password and optionally the bridge
+#      token.
+#   3. Start the bridge server (docker compose up, see README) and set
+#      `bridge_url` to its address.
+#
+# Requires ESPHome 2026.12 or newer (the satellite core sets min_version).
+# No `api:` section: the satellite never talks to Home Assistant at runtime;
+# Home Assistant is only the build tool.
+# =============================================================================
+
+substitutions:
+  # --- Node identity -------------------------------------------------------
+  name: xvf3800-voice
+  friendly_name: XVF3800 Voice Assistant
+
+  # --- Source refs ---------------------------------------------------------
+  # This repository (packages + va_bridge component). Set to your fork.
+  voice_assistant_repo: https://github.com/YOUR-USER/voice-assistant
+  voice_assistant_ref: main
+  # Base hardware repo (XVF3800 drivers, hardware package).
+  respeaker_ref: 2026.11.0
+  # Satellite core repo (core/base.yaml: phase ids, globals, boot logic).
+  respeaker_lite_ref: 2026.11.0
+
+  # --- Bridge connection ----------------------------------------------------
+  # WebSocket endpoint of the bridge server (server/app/main.py: /api/ws).
+  # Use the bridge's LAN address; ws:// (or wss:// behind a TLS proxy).
+  bridge_url: ws://192.168.1.10:8000/api/ws
+  # Shared token, must match SATELLITE_AUTH_TOKEN on the bridge.
+  # Empty if the bridge runs without a token (trusted LAN).
+  bridge_token: !secret bridge_token
+
+  # --- Wake word ------------------------------------------------------------
+  # microWakeWord model JSON. Default: the standard "Okay Nabu" model.
+  # Swap this URL (and the id) to use your own model — no package changes.
+  wake_word_model: https://github.com/OHF-Voice/micro-wake-word/releases/download/okay_nabu_20241226.3/okay_nabu.json
+  wake_word_id: okay_nabu
+  # Minimum ms between two handled detections (echo debounce).
+  wake_debounce_ms: "1000"
+
+  # --- Audio -----------------------------------------------------------------
+  # Wake word microphone gain (DSP ASR output channel).
+  mic_gain_factor: "1"
+  # Sample rate of the TTS downlink; must match MISTRAL_TTS_SAMPLE_RATE on
+  # the bridge (default 24000). The resampler speaker converts to 48 kHz.
+  tts_sample_rate: "24000"
+  # Full-duplex barge-in: keep the microphone streaming while the assistant
+  # speaks so the bridge can interrupt playback on user speech. Requires the
+  # XVF3800 AEC (comms channel) to suppress the echo.
+  barge_in: "true"
+  # Follow-up listening window in ms after the assistant finishes speaking
+  # (announced to the bridge per session). 0 = no follow-up window.
+  follow_up_timeout_ms: "8000"
+
+  # --- LED ring --------------------------------------------------------------
+  # Master brightness 0.0 - 1.0 and the per-state colors (0xRRGGBB).
+  led_brightness: "0.35"
+  led_color_idle: "0x001028"
+  led_color_listening: "0x0055FF"
+  led_color_thinking: "0xFF9900"
+  led_color_speaking: "0x00CC66"
+  led_color_error: "0xFF0000"
+  led_color_off: "0x000000"
+  mic_mute_leds: "1, 4, 7, 10"
+
+  # --- Misc -------------------------------------------------------------------
+  log_level: INFO
+  hidden_ssid: "false"
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+  project:
+    name: voice-assistant.xvf3800-bridge
+    version: "1.0.0"
+
+esp32:
+  board: esp32-s3-devkitc-1
+  cpu_frequency: 240MHz
+  variant: esp32s3
+  flash_size: 8MB
+  framework:
+    type: esp-idf
+    version: recommended
+    sdkconfig_options:
+      CONFIG_ESP32S3_DATA_CACHE_64KB: "y"
+      CONFIG_ESP32S3_DATA_CACHE_LINE_64B: "y"
+      CONFIG_ESP32S3_INSTRUCTION_CACHE_32KB: "y"
+      # Moves instructions and read-only data from flash into PSRAM on boot;
+      # speeds up microWakeWord at the cost of some PSRAM.
+      CONFIG_SPIRAM_RODATA: "y"
+      CONFIG_SPIRAM_FETCH_INSTRUCTIONS: "y"
+      CONFIG_BT_ALLOCATION_FROM_SPIRAM_FIRST: "y"
+      CONFIG_BT_BLE_DYNAMIC_ENV_MEMORY: "y"
+      CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC: "y"
+      CONFIG_MBEDTLS_SSL_PROTO_TLS1_3: "y"
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  fast_connect: ${hidden_ssid}
+  power_save_mode: none  # the microphone uplink is a continuous stream
+  reboot_timeout: 10min
+
+logger:
+  level: ${log_level}
+  initial_level: ${log_level}
+  logs:
+    sensor: WARN
+    micro_wake_word: INFO
+    va_bridge: INFO
+    i2s_audio: WARN
+    respeaker_xvf3800: INFO
+
+ota:
+  - platform: esphome
+    id: ota_esphome
+    password: !secret ota_password
+
+i2c:
+  - id: internal_i2c
+    sda: GPIO5
+    scl: GPIO6
+    scan: true
+    frequency: 400kHz
+
+psram:
+  mode: octal
+  speed: 80MHz
+  ignore_not_found: false
+
+# No `api:` section on purpose: the satellite communicates exclusively with
+# the bridge server (va_bridge component). Home Assistant is only the build
+# tool (ESPHome Device Builder) and the OTA target.
+
+packages:
+  # 1. Board hardware: I2S buses (XVF3800 is clock master, ESP32 runs as
+  #    I2S secondary/slave), microphone chain, speaker mixer, DSP, codec.
+  hardware:
+    url: https://github.com/TheBToby/Respeaker-XVF3800-Pipecat
+    ref: ${respeaker_ref}
+    refresh: 1d
+    files:
+      - packages/hardware.yaml
+
+  # 2. Satellite core base: phase id substitutions, globals
+  #    (voice_assistant_phase, init_in_progress), WiFi LED hooks, buttons.
+  #    Its `api:` block is removed in bridge-base.yaml.
+  core_base:
+    url: https://github.com/formatBCE/Respeaker-Lite-ESPHome-integration
+    ref: ${respeaker_lite_ref}
+    refresh: 1d
+    files:
+      - packages/core/base.yaml
+
+  # 3. Our glue: external components, `api: !remove`, sounds, switches,
+  #    play_sound script.
+  bridge_base:
+    url: ${voice_assistant_repo}
+    ref: ${voice_assistant_ref}
+    refresh: 1d
+    files:
+      - firmware/packages/bridge-base.yaml
+
+  # 4. LED ring state machine (standalone, substitution-driven).
+  leds_bridge:
+    url: ${voice_assistant_repo}
+    ref: ${voice_assistant_ref}
+    refresh: 1d
+    files:
+      - firmware/packages/leds-bridge.yaml
+
+  # 5. va_bridge component config + wake word engine.
+  bridge:
+    url: ${voice_assistant_repo}
+    ref: ${voice_assistant_ref}
+    refresh: 1d
+    files:
+      - firmware/packages/bridge.yaml
+
+  # 6. Wake word handler — must come LAST (after bridge.yaml), the same
+  #    ordering rule as the base repo's pipecat.yaml / pipecat-wake.yaml.
+  bridge_wake:
+    url: ${voice_assistant_repo}
+    ref: ${voice_assistant_ref}
+    refresh: 1d
+    files:
+      - firmware/packages/bridge-wake.yaml

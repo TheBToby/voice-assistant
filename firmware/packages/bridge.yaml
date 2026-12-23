@@ -1,0 +1,68 @@
+# =============================================================================
+# Bridge package — the va_bridge satellite link and the on-device wake word
+# engine (without the wake word handler; the handler lives in
+# bridge-wake.yaml, which must be included AFTER this file — the same ordering
+# rule as the base repo's pipecat.yaml / pipecat-wake.yaml pair).
+#
+# Audio paths (from hardware.yaml):
+#   uplink:   i2s_mics channel 0 (DSP "comms" output with AEC/AGC, 16 kHz)
+#   downlink: pipecat_resampling_speaker — the assistant downlink chain of the
+#             base hardware package (TTS PCM at ${tts_sample_rate} Hz is
+#             resampled to the 48 kHz mixer input). The id keeps its base-repo
+#             name; nothing else uses it once the Pipecat backend is replaced.
+# =============================================================================
+
+va_bridge:
+  id: bridge_va
+  url: ${bridge_url}
+  token: ${bridge_token}
+  barge_in: ${barge_in}
+  # Follow-up listening window for this device; announced to the bridge in the
+  # session hello. 0 = no follow-up window (session ends after each reply).
+  follow_up_timeout_ms: ${follow_up_timeout_ms}
+  microphone:
+    microphone: i2s_mics
+    channels: 0
+  speaker: pipecat_resampling_speaker
+  on_phase:
+    # Map the bridge phase onto the voice_assistant_phase global that drives
+    # the LED ring (same phase ids the base repo uses).
+    - lambda: |-
+        int p = ${voice_assist_idle_phase_id};
+        if (phase == "listening") {
+          p = ${voice_assist_listening_for_command_phase_id};
+        } else if (phase == "thinking") {
+          p = ${voice_assist_thinking_phase_id};
+        } else if (phase == "speaking") {
+          p = ${voice_assist_replying_phase_id};
+        } else if (phase == "error") {
+          p = ${voice_assist_error_phase_id};
+        }
+        id(voice_assistant_phase) = p;
+        id(control_leds).execute();
+  on_end:
+    - lambda: |-
+        id(voice_assistant_phase) = ${voice_assist_idle_phase_id};
+        id(control_leds).execute();
+  on_error:
+    - lambda: |-
+        id(voice_assistant_phase) = ${voice_assist_error_phase_id};
+        id(control_leds).execute();
+
+# On-device wake word engine. Models come from the device YAML substitution
+# `wake_word_model` (default: the standard microWakeWord model "Okay Nabu"),
+# so the wake word can be changed without touching any package file.
+# The on_wake_word_detected handler is intentionally NOT defined here — it
+# lives in bridge-wake.yaml (included after this file).
+micro_wake_word:
+  id: mww
+  microphone:
+    microphone: i2s_mics
+    channels: 1
+    gain_factor: ${mic_gain_factor}
+  stop_after_detection: false
+  models:
+    - model: ${wake_word_model}
+      id: ${wake_word_id}
+  vad:
+    probability_cutoff: 0.05

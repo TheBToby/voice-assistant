@@ -1,0 +1,97 @@
+# Voice Assistant Bridge — Docker Compose
+#
+# Quick start:
+#   cp .env.example .env        # fill in real values (or inject them from your
+#                               # secret manager, see README)
+#   docker compose up -d
+#
+# The bridge configures itself exclusively through container environment
+# variables. No config files are needed at runtime.
+
+services:
+  bridge:
+    build: ./server
+    container_name: voice-bridge
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      # --- required (inject from secret manager in production) ---
+      MISTRAL_API_KEY: ${MISTRAL_API_KEY:-}
+      MISTRAL_AGENT_ID: ${MISTRAL_AGENT_ID:-}
+      # --- optional overrides (defaults see .env.example) ---
+      HOST: ${HOST:-0.0.0.0}
+      PORT: ${PORT:-8000}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      SATELLITE_AUTH_TOKEN: ${SATELLITE_AUTH_TOKEN:-}
+      FOLLOW_UP_TIMEOUT_MS: ${FOLLOW_UP_TIMEOUT_MS:-8000}
+      MAX_SESSION_DURATION_MS: ${MAX_SESSION_DURATION_MS:-120000}
+      BARGE_IN: ${BARGE_IN:-true}
+      MISTRAL_STT_MODEL: ${MISTRAL_STT_MODEL:-voxtral-mini-transcribe-realtime-3}
+      MISTRAL_TTS_MODEL: ${MISTRAL_TTS_MODEL:-voxtral-mini-tts-3-0}
+      MISTRAL_TTS_VOICE_ID: ${MISTRAL_TTS_VOICE_ID:-}
+      MISTRAL_TTS_SAMPLE_RATE: ${MISTRAL_TTS_SAMPLE_RATE:-24000}
+      STT_LANGUAGE: ${STT_LANGUAGE:-}
+      TURN_MIN_SILENCE_MS: ${TURN_MIN_SILENCE_MS:-500}
+      TURN_END_TIMEOUT_MS: ${TURN_END_TIMEOUT_MS:-3000}
+    ports:
+      - "${BRIDGE_PORT:-8000}:8000"
+    healthcheck:
+      # python is guaranteed to exist in the image (no curl dependency).
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:8000/health').status == 200 else 1)",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    networks:
+      - voice
+
+  # Optional TURN server (coturn) for the planned WebRTC transport.
+  # Activated with: docker compose --profile turn up -d
+  # Only needed once the satellite supports WebRTC (roadmap, see README);
+  # the current WebSocket transport does not use TURN.
+  coturn:
+    image: coturn/coturn:latest
+    container_name: voice-coturn
+    restart: unless-stopped
+    profiles: ["turn"]
+    command:
+      - --listening-port=${TURN_PORT:-3478}
+      - --realm=${TURN_REALM:-voice.local}
+      - --user=${TURN_USER:-voice}:${TURN_PASSWORD:-changeme}
+      - --lt-cred-mech
+      - --no-cli
+      - --no-tls
+      - --no-dtls
+      - --log-file=stdout
+    ports:
+      - "${TURN_PORT:-3478}:${TURN_PORT:-3478}"
+      - "${TURN_PORT:-3478}:${TURN_PORT:-3478}/udp"
+      # Relay port range (UDP) — must be allowed between the network zones:
+      - "49160-49200:49160-49200/udp"
+    networks:
+      - voice
+
+networks:
+  voice:
+    driver: bridge
+
+# ---------------------------------------------------------------------------
+# Reverse proxy / TLS (option, commented out):
+# If the bridge is reachable through a reverse proxy (e.g. Traefik, nginx,
+# Caddy) terminate TLS there and forward /api/ws (WebSocket upgrade) and
+# /health to the bridge service. Example Caddyfile snippet:
+#
+#   voice.example.com {
+#       reverse_proxy bridge:8000
+#   }
+#
+# The satellite then uses wss://voice.example.com/api/ws?token=...
+# ---------------------------------------------------------------------------
