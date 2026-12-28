@@ -13,4 +13,7 @@ COPY app ./app
 EXPOSE 8000
 
 # Host/port come from the environment (12-factor); defaults match .env.example.
-CMD ["sh", "-c", "uvicorn app.main:app --host ${HOST:-0.0.0.0} --port ${PORT:-8000} --log-level ${LOG_LEVEL:-info}"]
+# LOG_LEVEL is normalized to lowercase: the uvicorn CLI only accepts lowercase
+# levels, while the app itself (Python logging) uses uppercase — both cases
+# must work (e.g. LOG_LEVEL=INFO from docker-compose defaults).
+CMD ["sh", "-c", "uvicorn app.main:app --host ${HOST:-0.0.0.0} --port ${PORT:-8000} --log-level $(printf '%s' \"${LOG_LEVEL:-info}\" | tr '[:upper:]' '[:lower:]')"]

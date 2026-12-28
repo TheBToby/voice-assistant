@@ -196,7 +196,7 @@ Studio-Agenten.
 | `FOLLOW_UP_TIMEOUT_MS` | nein | `8000` | Follow-up-Fenster (pro Session vom Satellit überschreibbar) |
 | `MAX_SESSION_DURATION_MS` | nein | `120000` | Hartes Session-Budget |
 | `BARGE_IN` | nein | `true` | `true` = `turn.allow_interruptions` des Agenten erben; `false` = pro Session abschalten |
-| `LOG_LEVEL` | nein | `INFO` | `DEBUG`/`INFO`/`WARNING`/`ERROR` |
+| `LOG_LEVEL` | nein | `INFO` | `DEBUG`/`INFO`/`WARNING`/`ERROR`/`CRITICAL` — Groß-/Kleinschreibung egal |
 | `TURN_PORT` / `TURN_REALM` / `TURN_USER` / `TURN_PASSWORD` | nein | siehe `.env.example` | coturn (nur WebRTC-Roadmap, Profil `turn`) |
 
 ## Netzwerk / Firewall zwischen den Zonen
