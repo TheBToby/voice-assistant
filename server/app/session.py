@@ -1,22 +1,27 @@
 """One VoiceSession per satellite WebSocket connection (= one wake-word event).
 
-Pipeline (no own VAD/turn/bot logic — all turn handling comes from the
-Mistral session):
+Pipeline (no own STT/TTS/VAD/turn/bot logic — everything comes from the
+Mistral Voice Agents session):
 
-  satellite WS (PCM16LE mono)
-    -> Voxtral realtime STT WebSocket (server-side turn detection)
-    -> (beta) Conversations API streaming (the configured agent, tools/MCP
-       run server-side at Mistral)
-    -> Voxtral realtime TTS WebSocket (text deltas fed as they stream in)
+  satellite WS (PCM16LE mono, uplink rate)
+    -> SatelliteAudioInterface (resample to 48 kHz)
+    -> Mistral Voice Agents session (client.audio.sessions.init with the saved
+       Studio agent: STT, turn detection, LLM, TTS, tools/MCP all run
+       server-side at Mistral)
+    -> SatelliteAudioInterface (resample to downlink rate)
     -> satellite WS (PCM chunks forwarded immediately = streaming playback)
 
-Barge-in: `turn.start` while the assistant is thinking/speaking cancels the
-running agent stream, closes the TTS WebSocket (cancels the generation
-server-side) and tells the satellite to stop playback immediately.
+Barge-in: handled by the session's turn configuration
+(turn.allow_interruptions, inherited from the saved agent). When the user
+speaks over the assistant (user transcript while speaking), the bridge tells
+the satellite to stop playback and drops outgoing chunks until the agent
+speaks again. No own VAD/interrupt handling.
 
-Lifecycle: the session ends on follow-up timeout, max duration, satellite
-bye/disconnect or a fatal Mistral error; every path closes both Mistral
-WebSockets and all tasks (no zombie sessions).
+Lifecycle: init() -> register handlers -> connect() -> wait()/done -> close()
+in finally. The session ends on follow-up timeout, max duration, satellite
+bye/disconnect, agent-side session end or a fatal agent error; every path
+closes the Voice Agents session (it disappears from the Studio session
+overview) and all tasks.
 """
 
 import asyncio
@@ -27,33 +32,26 @@ from typing import Any
 
 from fastapi import WebSocket
 from mistralai.client import Mistral
-from mistralai.extra.realtime import audio_bytes
 
 from . import protocol
-from .agent import AgentConversation
 from .config import Settings
-from .mistral_clients import connect_stt, connect_tts
+from .voice_agent import SatelliteAudioInterface
 
 log = logging.getLogger("bridge.session")
 
 ERROR_END_REASONS = {
-    "stt_error",
-    "tts_error",
     "agent_error",
     "mistral_connect_failed",
 }
 
-
-def _error_text(event: Any) -> str:
-    for attr in ("error", "message"):
-        value = getattr(event, attr, None)
-        if isinstance(value, str):
-            return value
-        if value is not None:
-            inner = getattr(value, "message", None)
-            if isinstance(inner, str):
-                return inner
-    return str(event)
+# Agent states (VoiceAgentStateChangedEvent.state) mapped to satellite phases.
+_STATE_PHASES = {
+    "listening": protocol.PHASE_LISTENING,
+    "thinking": protocol.PHASE_THINKING,
+    "speaking": protocol.PHASE_SPEAKING,
+    # "idle": conversation still open, microphone hot -> keep listening phase.
+    "idle": protocol.PHASE_LISTENING,
+}
 
 
 class VoiceSession:
@@ -68,35 +66,25 @@ class VoiceSession:
         self._settings = settings
         self._client = client
         self.session_id = session_id
-        self.conversation = AgentConversation(client, settings)
 
         self._done = asyncio.Event()
         self._end_reason = ""
         self._phase = ""
 
-        self._stt: Any = None
-        self._tts: Any = None
-        self._tts_pump: asyncio.Task | None = None
+        self._audio: SatelliteAudioInterface | None = None
+        self._agent_session: Any = None
 
         self._tasks: list[asyncio.Task] = []
         self._spawned: set[asyncio.Task] = set()
-        self._turn_task: asyncio.Task | None = None
         self._follow_up_task: asyncio.Task | None = None
 
-        self._transcript = ""
-        self._pending: str | None = None
-        self._turn_seq = 0
-        self._flush_event = asyncio.Event()
-
         self._speaking = False
-        self._tts_generation_active = False
         self._interrupted = False
 
         self._t0 = 0.0
         self._turn_end_time: float | None = None
         self._first_audio_sent = False
         self._first_audio_ms = 0.0
-        self._turns = 0
         # Per-session override sent by the satellite in its "hello" message.
         self._follow_up_override_ms: int | None = None
 
@@ -107,54 +95,88 @@ class VoiceSession:
         log.info("session %s started (wake word)", self.session_id)
         await self._send_text(
             protocol.session_start(
-                self._settings.mistral_tts_sample_rate,
+                self._settings.satellite_downlink_sample_rate,
                 self._settings.satellite_sample_rate,
             )
         )
 
+        self._audio = SatelliteAudioInterface(
+            uplink_rate=self._settings.satellite_sample_rate,
+            downlink_rate=self._settings.satellite_downlink_sample_rate,
+            on_output=self._on_agent_audio,
+        )
+
+        init_kwargs: dict[str, Any] = {
+            "agent_id": self._settings.mistral_agent_id,
+            "audio_interface": self._audio,
+        }
+        if self._settings.agent_version is not None:
+            init_kwargs["agent_version"] = self._settings.agent_version
+        if self._settings.mistral_voice_id:
+            init_kwargs["tts"] = {"voice_id": self._settings.mistral_voice_id}
+        if not self._settings.barge_in:
+            init_kwargs["turn"] = {"allow_interruptions": False}
+
         try:
-            self._stt, self._tts = await asyncio.gather(
-                connect_stt(self._client, self._settings),
-                connect_tts(self._client, self._settings),
+            self._agent_session = await self._client.audio.sessions.init(
+                **init_kwargs
             )
+            self._register_handlers(self._agent_session)
+            await self._agent_session.connect()
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
-            log.error("session %s: Mistral connect failed: %s", self.session_id, exc)
+            log.error(
+                "session %s: voice agent session start failed: %s",
+                self.session_id,
+                exc,
+            )
             await self._set_phase(protocol.PHASE_ERROR)
-            await self._send_text(protocol.error(f"mistral connect failed: {exc}"))
+            await self._send_text(protocol.error(f"voice agent start failed: {exc}"))
             self._request_end("mistral_connect_failed")
             await self._finish()
             return
 
-        self._tts_pump = self._spawn(self._pump_tts(self._tts))
+        log.info(
+            "session %s: voice agent session %s connected",
+            self.session_id,
+            getattr(self._agent_session, "id", "?"),
+        )
         await self._set_phase(protocol.PHASE_LISTENING)
 
         self._tasks = [
             asyncio.create_task(self._pump_satellite()),
-            asyncio.create_task(self._pump_stt()),
             asyncio.create_task(self._max_duration_timer()),
+            asyncio.create_task(self._wait_agent_session(self._agent_session)),
         ]
 
         await self._done.wait()
         await self._finish()
 
+    def _register_handlers(self, session: Any) -> None:
+        session.on("connected", self._on_connected)
+        session.on("disconnected", self._on_disconnected)
+        session.on("error", self._on_error)
+        session.on("agent_state_changed", self._on_state_changed)
+        session.on("transcript", self._on_transcript)
+
     async def _finish(self) -> None:
-        """Cancel everything, close both Mistral WebSockets, notify satellite."""
+        """Cancel everything, close the Voice Agents session, notify satellite."""
         tasks = list(self._tasks) + list(self._spawned)
-        if self._tts_pump is not None:
-            tasks.append(self._tts_pump)
         for task in tasks:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
 
-        for name, conn in (("STT", self._stt), ("TTS", self._tts)):
-            if conn is not None:
-                try:
-                    await conn.close()
-                except Exception as exc:
-                    log.debug("session %s: %s close failed: %s", self.session_id, name, exc)
-        self._stt = None
-        self._tts = None
+        try:
+            if self._agent_session is not None:
+                # Idempotent; also releases a session that never connected.
+                # Stops the audio interface and closes the remote session.
+                await self._agent_session.close()
+        except Exception as exc:
+            log.debug("session %s: agent session close failed: %s", self.session_id, exc)
+        self._agent_session = None
+        self._audio = None
 
         reason = self._end_reason or "unknown"
         final_phase = (
@@ -168,19 +190,18 @@ class VoiceSession:
             f"{self._first_audio_ms:.0f}" if self._first_audio_sent else "none"
         )
         log.info(
-            "metric session_end session=%s reason=%s duration_ms=%.0f turns=%d "
+            "metric session_end session=%s reason=%s duration_ms=%.0f "
             "wake_to_first_audio_ms=%s",
             self.session_id,
             reason,
             duration_ms,
-            self._turns,
             first_audio,
         )
 
     # ------------------------------------------------------------- satellite
 
     async def _pump_satellite(self) -> None:
-        """Satellite -> bridge: binary PCM chunks to STT, JSON control."""
+        """Satellite -> bridge: binary PCM chunks into the audio interface."""
         try:
             while True:
                 message = await self._ws.receive()
@@ -189,13 +210,8 @@ class VoiceSession:
                     return
                 chunk = message.get("bytes")
                 if chunk is not None:
-                    if self._stt is not None and not self._done.is_set():
-                        try:
-                            await self._stt.send_audio(chunk)
-                        except Exception as exc:
-                            log.warning("session %s: STT send failed: %s", self.session_id, exc)
-                            self._request_end("stt_error")
-                            return
+                    if self._audio is not None and not self._done.is_set():
+                        self._audio.feed_input(chunk)
                 else:
                     text = message.get("text")
                     if text:
@@ -236,199 +252,121 @@ class VoiceSession:
             self._request_end("satellite_disconnected")
             return False
 
-    # ------------------------------------------------------------------- STT
+    # --------------------------------------------------------- agent events
 
-    async def _pump_stt(self) -> None:
-        try:
-            async for event in self._stt.events():
-                event_type = getattr(event, "type", None)
-                if event_type == "turn.start":
-                    await self._on_turn_start()
-                elif event_type == "transcription.text.delta":
-                    self._transcript += getattr(event, "text", "") or ""
-                elif event_type == "turn.end":
-                    self._on_turn_end()
-                elif event_type == "transcription.flush_done":
-                    self._flush_event.set()
-                elif event_type == "error":
-                    log.error(
-                        "session %s: STT error: %s", self.session_id, _error_text(event)
-                    )
-                    self._request_end("stt_error")
-                    return
-                # session.created/updated, transcription.done, turn.eager_end,
-                # turn.resume: no action needed.
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            if not self._done.is_set():
-                log.error("session %s: STT stream failed: %s", self.session_id, exc)
-                self._request_end("stt_error")
+    def _on_connected(self, event: Any) -> None:
+        log.debug("session %s: agent event connected (%s)", self.session_id, event)
 
-    async def _on_turn_start(self) -> None:
-        self._turn_seq += 1
-        self._cancel_follow_up()
-        if self._pending is not None:
-            # Previous turn still waiting for its flush: release it early.
-            self._flush_event.set()
-        busy = (
-            (self._turn_task is not None and not self._turn_task.done())
-            or self._speaking
-            or self._tts_generation_active
+    def _on_disconnected(self, event: Any) -> None:
+        # The waiter task maps the actual session end to an end reason.
+        log.info(
+            "session %s: agent disconnected (reason=%s)",
+            self.session_id,
+            getattr(event, "reason", None),
         )
-        self._transcript = ""
-        if busy and self._settings.barge_in:
-            self._spawn(self._barge_in())
-        elif busy:
-            log.info("session %s: turn.start while busy, barge_in disabled", self.session_id)
-        await self._set_phase(protocol.PHASE_LISTENING)
 
-    def _on_turn_end(self) -> None:
-        snapshot = self._transcript.strip()
-        self._transcript = ""
-        if not snapshot:
-            return
-        if self._pending is not None:
-            self._flush_event.set()  # release previous waiter
-        self._pending = snapshot
-        seq = self._turn_seq
-        self._spawn(self._process_turn(seq))
-
-    async def _process_turn(self, seq: int) -> None:
-        """Collect late deltas (bounded), then start the agent turn."""
-        self._flush_event.clear()
-        try:
-            await self._stt.flush_now()
-        except Exception:
-            pass
-        try:
-            await asyncio.wait_for(
-                self._flush_event.wait(),
-                timeout=self._settings.turn_flush_timeout_ms / 1000.0,
-            )
-        except asyncio.TimeoutError:
-            pass
-
-        snapshot = self._pending or ""
-        self._pending = None
-        if self._turn_seq == seq:
-            # No new turn started meanwhile: late deltas belong to this turn.
-            late = self._transcript.strip()
-            self._transcript = ""
-            if late:
-                snapshot = f"{snapshot} {late}".strip()
-        if not snapshot:
-            return
-
-        if self._turn_task is not None and not self._turn_task.done():
-            self._turn_task.cancel()
-        self._turns += 1
-        self._turn_end_time = time.monotonic()
-        log.info("session %s: turn %d transcript: %r", self.session_id, self._turns, snapshot)
-        self._turn_task = self._spawn(self._run_turn(snapshot))
-
-    # ------------------------------------------------------------ agent+TTS
-
-    async def _run_turn(self, transcript: str) -> None:
-        await self._set_phase(protocol.PHASE_THINKING)
-        try:
-            if self._tts is None:
-                # Reconnect after a barge-in closed the previous TTS socket.
-                self._tts = await connect_tts(self._client, self._settings)
-                self._tts_pump = self._spawn(self._pump_tts(self._tts))
-            self._interrupted = False
-            first_text = True
-            async for text in self.conversation.stream_turn(transcript):
-                if first_text:
-                    first_text = False
-                    self._tts_generation_active = True
-                await self._tts.send_text(text)
-            if self._tts_generation_active:
-                await self._tts.flush()
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            log.error("session %s: agent turn failed: %s", self.session_id, exc)
+    def _on_error(self, event: Any) -> None:
+        fatal = getattr(event, "fatal", False)
+        message = getattr(event, "message", event)
+        code = getattr(event, "code", "?")
+        log.log(
+            logging.ERROR if fatal else logging.WARNING,
+            "session %s: agent error (fatal=%s code=%s): %s",
+            self.session_id,
+            fatal,
+            code,
+            message,
+        )
+        if fatal:
             self._request_end("agent_error")
 
-    async def _pump_tts(self, conn: Any) -> None:
-        """TTS -> satellite: forward every audio chunk immediately."""
+    async def _on_state_changed(self, event: Any) -> None:
+        new = getattr(event, "state", None)
+        old = getattr(event, "old_state", None)
+        log.debug(
+            "session %s: agent state %s -> %s", self.session_id, old, new
+        )
+        if new == "speaking":
+            self._speaking = True
+            self._interrupted = False
+            self._cancel_follow_up()
+        elif old == "speaking":
+            # Assistant stopped speaking (normal end or interrupt).
+            self._speaking = False
+            if not self._interrupted and new in ("listening", "idle"):
+                self._arm_follow_up()
+        if new == "thinking":
+            # Proxy for turn end: user finished speaking, agent starts working.
+            self._turn_end_time = time.monotonic()
+            self._cancel_follow_up()
+        phase = _STATE_PHASES.get(new)
+        if phase is not None and not self._done.is_set():
+            await self._set_phase(phase)
+
+    async def _on_transcript(self, event: Any) -> None:
+        role = getattr(event, "role", "?")
+        content = getattr(event, "content", "")
+        final = getattr(event, "final", False)
+        log.debug(
+            "session %s: transcript role=%s final=%s: %r",
+            self.session_id,
+            role,
+            final,
+            content,
+        )
+        if role != "user":
+            return
+        # User speech activity cancels a running follow-up window.
+        self._cancel_follow_up()
+        if self._speaking and not self._interrupted and not self._done.is_set():
+            # Barge-in: the session's turn handling stops the agent's reply
+            # server-side; here we stop satellite playback and drop the
+            # remaining outgoing chunks until the agent speaks again.
+            log.info("session %s: barge-in, interrupting assistant", self.session_id)
+            self._interrupted = True
+            await self._send_text(protocol.barge_in())
+            await self._set_phase(protocol.PHASE_LISTENING)
+
+    async def _wait_agent_session(self, session: Any) -> None:
+        """End the conversation when the agent-side session terminates."""
         try:
-            async for event in conn.events():
-                event_type = getattr(event, "type", None)
-                if event_type == "speech.audio.delta":
-                    if self._interrupted:
-                        continue  # stale audio of an interrupted generation
-                    chunk = audio_bytes(event)
-                    if not chunk:
-                        continue
-                    if not self._speaking:
-                        self._speaking = True
-                        await self._set_phase(protocol.PHASE_SPEAKING)
-                        now = time.monotonic()
-                        if not self._first_audio_sent:
-                            self._first_audio_sent = True
-                            self._first_audio_ms = (now - self._t0) * 1000
-                            log.info(
-                                "metric wake_to_first_audio_ms=%.0f session=%s",
-                                self._first_audio_ms,
-                                self.session_id,
-                            )
-                        if self._turn_end_time is not None:
-                            log.info(
-                                "metric turn_end_to_first_audio_ms=%.0f session=%s",
-                                (now - self._turn_end_time) * 1000,
-                                self.session_id,
-                            )
-                            self._turn_end_time = None
-                    if not await self._send_bytes(chunk):
-                        return
-                elif event_type == "speech.audio.done":
-                    self._speaking = False
-                    self._tts_generation_active = False
-                    was_interrupted = self._interrupted
-                    self._interrupted = False
-                    if not was_interrupted and not self._done.is_set():
-                        await self._set_phase(protocol.PHASE_LISTENING)
-                        self._arm_follow_up()
-                elif event_type == "error":
-                    log.error(
-                        "session %s: TTS error: %s", self.session_id, _error_text(event)
-                    )
-                    self._request_end("tts_error")
-                    return
+            await session.wait()
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             if not self._done.is_set():
-                log.error("session %s: TTS stream failed: %s", self.session_id, exc)
-                self._request_end("tts_error")
+                log.error(
+                    "session %s: voice agent session failed: %s", self.session_id, exc
+                )
+                self._request_end("agent_error")
+            return
+        if not self._done.is_set():
+            log.info("session %s: agent ended the session", self.session_id)
+            self._request_end("agent_ended")
 
-    async def _barge_in(self) -> None:
-        log.info("session %s: barge-in, interrupting assistant", self.session_id)
-        self._interrupted = True
-        if self._turn_task is not None:
-            self._turn_task.cancel()
-            self._turn_task = None
-        await self._close_tts()
-        self._speaking = False
-        self._tts_generation_active = False
-        await self._send_text(protocol.barge_in())
-        await self._set_phase(protocol.PHASE_LISTENING)
+    # ----------------------------------------------------------- agent audio
 
-    async def _close_tts(self) -> None:
-        pump = self._tts_pump
-        self._tts_pump = None
-        if pump is not None:
-            pump.cancel()
-            await asyncio.gather(pump, return_exceptions=True)
-        conn = self._tts
-        self._tts = None
-        if conn is not None:
-            try:
-                await conn.close()
-            except Exception:
-                pass
+    async def _on_agent_audio(self, chunk: bytes) -> None:
+        """Downlink: forward agent audio only while the agent is speaking."""
+        if self._done.is_set() or self._interrupted or not self._speaking:
+            return  # silence between turns / stale chunks after a barge-in
+        if not self._first_audio_sent:
+            self._first_audio_sent = True
+            now = time.monotonic()
+            self._first_audio_ms = (now - self._t0) * 1000
+            log.info(
+                "metric wake_to_first_audio_ms=%.0f session=%s",
+                self._first_audio_ms,
+                self.session_id,
+            )
+        if self._turn_end_time is not None:
+            log.info(
+                "metric turn_end_to_first_audio_ms=%.0f session=%s",
+                (time.monotonic() - self._turn_end_time) * 1000,
+                self.session_id,
+            )
+            self._turn_end_time = None
+        await self._send_bytes(chunk)
 
     # -------------------------------------------------------------- watchdogs
 

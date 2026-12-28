@@ -55,8 +55,9 @@ substitutions:
   # --- Audio -----------------------------------------------------------------
   # Wake word microphone gain (DSP ASR output channel).
   mic_gain_factor: "1"
-  # Sample rate of the TTS downlink; must match MISTRAL_TTS_SAMPLE_RATE on
-  # the bridge (default 24000). The resampler speaker converts to 48 kHz.
+  # Sample rate of the agent-audio downlink; must match
+  # SATELLITE_DOWNLINK_SAMPLE_RATE on the bridge (default 24000).
+  # The resampler speaker converts to 48 kHz.
   tts_sample_rate: "24000"
   # Full-duplex barge-in: keep the microphone streaming while the assistant
   # speaks so the bridge can interrupt playback on user speech. Requires the

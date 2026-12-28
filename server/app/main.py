@@ -1,12 +1,14 @@
 """FastAPI bridge server.
 
 Endpoints:
-  GET  /health   - liveness/readiness + active session count (Docker healthcheck)
+  GET  /health   - liveness/readiness + agent verification status
+                   (Docker healthcheck)
   WS   /api/ws   - satellite link, one WebSocket connection per conversation
                    (opened by the satellite immediately after wake-word detection)
 
-The Mistral pipeline (STT -> agent -> TTS) lives in session.py; this module
-only handles HTTP/WS plumbing, auth and the session registry.
+The Mistral Voice Agents session (STT -> agent -> TTS, all server-side at
+Mistral) lives in session.py; this module only handles HTTP/WS plumbing,
+auth, the startup agent verification and the session registry.
 """
 
 import logging
@@ -17,6 +19,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from mistralai.client import Mistral
 
+from . import protocol
 from .config import get_settings
 from .session import VoiceSession
 
@@ -27,17 +30,41 @@ settings = get_settings()
 # Active sessions, for the health endpoint and shutdown cleanup.
 active_sessions: set[VoiceSession] = set()
 
+# Result of the startup agent verification (see lifespan). False disables
+# new sessions but keeps the container running and the healthcheck alive.
+agent_reachable: bool = False
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    global agent_reachable
     settings.validate_required()
     logging.basicConfig(
         level=getattr(logging, settings.log_level.upper(), logging.INFO),
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
     log.info("bridge starting (agent_id=%s)", settings.mistral_agent_id)
+    try:
+        agent = await mistral_client.audio.agents.get_async(
+            agent_id=settings.mistral_agent_id
+        )
+        agent_reachable = True
+        log.info(
+            "agent verification OK: %s | %s (version %s)",
+            agent.id,
+            agent.name,
+            getattr(agent, "version", "?"),
+        )
+    except Exception as exc:
+        agent_reachable = False
+        log.error(
+            "Agent nicht im Workspace sichtbar — API-Key/Workspace prüfen "
+            "(MISTRAL_API_KEY/MISTRAL_AGENT_ID). Sessions sind deaktiviert, "
+            "der Server läuft weiter. Fehler: %s",
+            exc,
+        )
     yield
-    # Shutdown: end every active session cleanly (closes Mistral sockets).
+    # Shutdown: end every active session cleanly (closes agent sessions).
     for session in list(active_sessions):
         session._request_end("server_shutdown")
     log.info("bridge stopped")
@@ -58,6 +85,7 @@ async def health() -> dict:
         "status": "ok",
         "active_sessions": len(active_sessions),
         "agent_configured": bool(settings.mistral_agent_id),
+        "agent_reachable": agent_reachable,
     }
 
 
@@ -77,6 +105,13 @@ async def satellite_ws(ws: WebSocket, token: str = "") -> None:
             await ws.close(code=4401, reason="unauthorized")
             return
     await ws.accept()
+    if not agent_reachable:
+        await ws.send_text(
+            protocol.error("agent not reachable — check bridge log (API key/agent ID)")
+        )
+        await ws.send_text(protocol.end("agent_unreachable"))
+        await ws.close()
+        return
     session = VoiceSession(
         ws=ws,
         settings=settings,

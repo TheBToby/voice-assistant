@@ -1,4 +1,10 @@
 fastapi>=0.115,<1.0
 uvicorn[standard]>=0.30,<1.0
 pydantic-settings>=2.5,<3.0
-mistralai[realtime]>=1.9,<4.0
+# Voice Agents SDK. The [voice-agents] extra additionally pulls in pyaudio
+# (PortAudio system dependency) for the default microphone/speaker interface;
+# the bridge uses a custom audio interface instead, so livekit + numpy are
+# installed directly and no system audio packages are needed in the image.
+mistralai>=3.14,<4.0
+livekit>=1.1,<2.0
+numpy>=1.26,<3.0

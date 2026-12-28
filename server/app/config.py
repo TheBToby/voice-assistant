@@ -2,6 +2,11 @@
 
 Productive values are injected by a secret manager; `.env.example` documents every
 variable and never contains real values.
+
+STT/TTS/LLM models, voice, instructions, tools/MCP and turn detection are NOT
+configured here: they live in the saved Mistral Studio Voice Agent and are
+versioned there. The bridge only selects the agent (and optionally overrides
+voice/version per session).
 """
 
 from functools import lru_cache
@@ -16,31 +21,22 @@ class Settings(BaseSettings):
     mistral_api_key: str = ""
     mistral_agent_id: str = ""
     mistral_server_url: str = "https://api.mistral.ai"
-
-    # STT (Voxtral realtime, WebSocket)
-    mistral_stt_model: str = "voxtral-mini-transcribe-realtime-3"
-    stt_language: str = ""  # ISO 639-1, e.g. "de"; empty = auto-detect
-    stt_target_streaming_delay_ms: int = 480
-    turn_min_silence_ms: int = 500
-    turn_end_timeout_ms: int = 3000
-    turn_start_threshold: float = 0.5
-    turn_end_threshold: float = 0.33
-    turn_eager_end_threshold: float = 0.5
-
-    # TTS (Voxtral realtime, WebSocket)
-    mistral_tts_model: str = "voxtral-mini-tts-3-0"
-    mistral_tts_voice_id: str = ""  # empty = provider default voice
-    mistral_tts_response_format: str = "pcm"
-    # Sample rate of the TTS PCM downlink, announced to the satellite in
-    # `session_start` so its resampler can be configured. Voxtral TTS emits
-    # 24 kHz PCM by default.
-    mistral_tts_sample_rate: int = 24000
+    # Optional per-session override of the saved agent's voice; empty = saved
+    # agent configuration.
+    mistral_voice_id: str = ""
+    # Optional pin of the saved agent version; empty = latest version.
+    mistral_agent_version: str = ""
 
     # --- Satellite link ------------------------------------------------------
     host: str = "0.0.0.0"
     port: int = 8000
-    # Sample rate of the satellite uplink (PCM16LE mono).
+    # Sample rate of the satellite uplink (PCM16LE mono). The bridge resamples
+    # to the 48 kHz format of the Voice Agents SDK.
     satellite_sample_rate: int = 16000
+    # Sample rate of the downlink to the satellite (PCM16LE mono), announced in
+    # `session_start` so its resampler can be configured. The SDK emits 48 kHz;
+    # the bridge resamples to this rate.
+    satellite_downlink_sample_rate: int = 24000
     # Optional shared token; the satellite passes it as ?token= on the WS URL.
     # Empty disables authentication (trusted LAN).
     satellite_auth_token: str = ""
@@ -51,18 +47,19 @@ class Settings(BaseSettings):
     follow_up_timeout_ms: int = 8000
     # Hard budget for one conversation, independent of activity.
     max_session_duration_ms: int = 120000
-    # Grace period after turn.end to collect late transcription deltas before
-    # the turn is sent to the agent.
-    turn_flush_timeout_ms: int = 1000
-    # Full-duplex barge-in: user speech during the assistant reply interrupts
-    # playback and the running generation.
+    # Full-duplex barge-in. True = inherit the saved agent's
+    # turn.allow_interruptions (recommended); false = force-interrupt off for
+    # this session.
     barge_in: bool = True
-    # Initial Mistral WebSocket connect attempts with exponential backoff.
-    mistral_connect_attempts: int = 3
-    mistral_connect_backoff_base_ms: int = 500
 
     # --- Logging -------------------------------------------------------------
     log_level: str = "INFO"
+
+    @property
+    def agent_version(self) -> int | None:
+        """Parsed MISTRAL_AGENT_VERSION; None = latest saved version."""
+        raw = self.mistral_agent_version.strip()
+        return int(raw) if raw else None
 
     def validate_required(self) -> None:
         missing = [

@@ -1,7 +1,7 @@
 """In-process smoke test: starts the real FastAPI app on localhost, exercises
-health + WebSocket session lifecycle with a dummy Mistral key (connect fails
-cleanly), then shuts down. No background processes, no external calls except
-the (failing) Mistral handshake attempted by the app itself.
+health + WebSocket session guard with a dummy Mistral key (startup agent
+verification fails cleanly against a dead API URL), then shuts down. No
+background processes, no external calls.
 
 Run from server/:  .venv/bin/python tests/smoke_inprocess.py
 """
@@ -16,8 +16,9 @@ os.environ.setdefault("MISTRAL_API_KEY", "dummy")
 os.environ.setdefault("MISTRAL_AGENT_ID", "ag_dummy")
 os.environ.setdefault("SATELLITE_AUTH_TOKEN", "smoke-token")
 os.environ.setdefault("LOG_LEVEL", "WARNING")
-# Hermetic: point the Mistral client at a dead local port so the WebSocket
-# connect fails fast with "connection refused" (no external network needed).
+# Hermetic: point the Mistral client at a dead local port so the startup
+# agent verification fails fast with "connection refused" (no external
+# network needed). The app must keep running with agent_reachable=false.
 os.environ.setdefault("MISTRAL_SERVER_URL", "http://127.0.0.1:9")
 
 PORT = 8437
@@ -47,6 +48,8 @@ async def run_checks() -> list[str]:
     print("health:", health)
     if health["status"] != "ok":
         failures.append(f"health not ok: {health}")
+    if health.get("agent_reachable") is not False:
+        failures.append(f"expected agent_reachable=false: {health}")
 
     # Auth enabled: no token -> rejected.
     try:
@@ -55,18 +58,12 @@ async def run_checks() -> list[str]:
     except Exception as exc:
         print("auth rejected as expected:", type(exc).__name__)
 
-    # With token: session_start, then clean error end (dummy Mistral key).
+    # With token: agent unreachable -> clear error + end, no session started.
     async with websockets.connect(f"{base}/api/ws?token=smoke-token") as ws:
-        first = json.loads(await asyncio.wait_for(ws.recv(), timeout=5))
-        print("first message:", first)
-        if first.get("type") != "session_start":
-            failures.append(f"expected session_start, got {first}")
-        await ws.send(b"\x00\x01" * 320)  # 20 ms PCM16 @ 16 kHz
-
         messages = []
         try:
             while True:
-                raw = await asyncio.wait_for(ws.recv(), timeout=20)
+                raw = await asyncio.wait_for(ws.recv(), timeout=5)
                 messages.append(
                     ("bytes", len(raw)) if isinstance(raw, bytes) else json.loads(raw)
                 )
@@ -75,12 +72,14 @@ async def run_checks() -> list[str]:
         print("session messages:", messages)
         dicts = [m for m in messages if isinstance(m, dict)]
         types = [m["type"] for m in dicts]
+        if "error" not in types:
+            failures.append(f"no error message: {types}")
         if "end" not in types:
             failures.append(f"no end message: {types}")
         else:
             end = next(m for m in dicts if m["type"] == "end")
             print("end reason:", end["reason"])
-            if end["reason"] != "mistral_connect_failed":
+            if end["reason"] != "agent_unreachable":
                 failures.append(f"unexpected end reason: {end['reason']}")
 
     health = await fetch_health()
