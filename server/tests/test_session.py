@@ -1,113 +1,105 @@
-"""End-to-end tests of the session pipeline with fake Mistral connections.
+"""End-to-end tests of the session pipeline with a fake Voice Agents session.
 
-The production path uses the real SDK clients; these tests replace the
-network-facing pieces (STT/TTS WebSockets, agent stream, satellite WS) with
-scriptable fakes and verify the bridge logic: turn handling, streaming
-playback, barge-in, follow-up/max-duration timeouts and clean cleanup.
+The production path uses the real SDK (`client.audio.sessions.init`); these
+tests replace the network-facing pieces (agent session, satellite WS) with
+scriptable fakes and verify the bridge logic: audio resampling into/out of
+the SDK's 48 kHz format, phase mapping from agent states, streaming playback
+gating, barge-in, follow-up/max-duration timeouts and clean cleanup.
 """
 
 import asyncio
-import base64
+import inspect
 import json
 import time
 import types
+from collections import defaultdict
 
 import pytest
 
-import app.session as session_module
 from app.config import Settings
 from app.session import VoiceSession
+from app.voice_agent import PcmResampler
 
 
 # --------------------------------------------------------------------- fakes
 
 
-def ev(type_, **kwargs):
-    return types.SimpleNamespace(type=type_, **kwargs)
+def ev(**kwargs):
+    return types.SimpleNamespace(**kwargs)
 
 
-class FakeSTT:
-    def __init__(self):
-        self.sent_audio: list[bytes] = []
+class FakeAgentSession:
+    """Stands in for mistralai.extra.voice_agents.session.VoiceAgentSession."""
+
+    def __init__(self, audio_interface):
+        self._audio_interface = audio_interface
+        self._handlers: dict[str, list] = defaultdict(list)
+        self.id = "va_session_fake"
+        self.connected = False
         self.closed = False
-        self.flush_now_calls = 0
-        self._queue: asyncio.Queue = asyncio.Queue()
+        self.fatal_error: Exception | None = None
+        # What the SDK transport would have sent to the agent (48 kHz PCM).
+        self.received_audio: list[bytes] = []
+        self._input_task: asyncio.Task | None = None
 
-    def push(self, event):
-        self._queue.put_nowait(event)
+    def on(self, event, handler):
+        self._handlers[event].append(handler)
+        return lambda: None
 
-    async def send_audio(self, chunk: bytes):
-        self.sent_audio.append(chunk)
+    async def emit(self, event, payload):
+        for handler in list(self._handlers.get(event, [])):
+            result = handler(payload)
+            if inspect.isawaitable(result):
+                await result
 
-    async def flush_now(self):
-        self.flush_now_calls += 1
-        self.push(ev("transcription.flush_done"))
+    async def connect(self):
+        self.connected = True
+        # The real SDK starts the interface, then pumps input -> transport.
+        await self._audio_interface.start()
+        self._input_task = asyncio.create_task(self._pump_input())
+        await self.emit("connected", ev(session_id=self.id))
 
-    async def events(self):
-        while True:
-            event = await self._queue.get()
-            if event is None:
-                return
-            yield event
+    async def _pump_input(self):
+        try:
+            async for chunk in self._audio_interface.input_audio():
+                self.received_audio.append(chunk)
+        except asyncio.CancelledError:
+            raise
 
-    async def close(self):
+    async def wait(self):
+        while not self.closed:
+            await asyncio.sleep(0.005)
+        if self.fatal_error is not None:
+            raise self.fatal_error
+
+    async def close(self, reason=None):
+        if self.closed:
+            return
         self.closed = True
-        self._queue.put_nowait(None)
+        if self._input_task is not None:
+            self._input_task.cancel()
+            await asyncio.gather(self._input_task, return_exceptions=True)
+        await self._audio_interface.stop()
+        await self.emit("disconnected", ev(session_id=self.id, reason=reason))
 
 
-class FakeTTS:
-    # Simulated synthesis latency per text delta (seconds). Tests that need
-    # the generation to still be active raise this.
-    delta_delay: float = 0.0
-
+class FakeSessions:
     def __init__(self):
-        self.received_text: list[str] = []
-        self.flushes = 0
-        self.closed = False
-        self._queue: asyncio.Queue = asyncio.Queue()
+        self.init_kwargs: dict | None = None
+        self.session: FakeAgentSession | None = None
+        self.fail_with: Exception | None = None
 
-    async def send_text(self, text: str):
-        self.received_text.append(text)
-        if self.delta_delay:
-            await asyncio.sleep(self.delta_delay)
-        # Simulate streaming synthesis: one audio delta per text delta.
-        payload = base64.b64encode(b"\x01\x02\x03\x04").decode()
-        self._queue.put_nowait(ev("speech.audio.delta", audio_data=payload))
-
-    async def flush(self):
-        self.flushes += 1
-        self._queue.put_nowait(ev("speech.audio.done"))
-
-    async def events(self):
-        while True:
-            event = await self._queue.get()
-            if event is None:
-                return
-            yield event
-
-    async def close(self):
-        self.closed = True
-        self._queue.put_nowait(None)
+    async def init(self, **kwargs):
+        self.init_kwargs = kwargs
+        if self.fail_with is not None:
+            raise self.fail_with
+        self.session = FakeAgentSession(kwargs["audio_interface"])
+        return self.session
 
 
-class FakeConversation:
-    """Replaces app.session.AgentConversation."""
-
-    answers: list[list[str]] = []
-    instances: list["FakeConversation"] = []
-
-    def __init__(self, client, settings):
-        self.turns: list[str] = []
-        self.conversation_id: str | None = None
-        FakeConversation.instances.append(self)
-
-    async def stream_turn(self, transcript: str):
-        self.turns.append(transcript)
-        if self.conversation_id is None:
-            self.conversation_id = "conv_fake_1"
-        answer = FakeConversation.answers.pop(0) if FakeConversation.answers else ["ok"]
-        for part in answer:
-            yield part
+class FakeClient:
+    def __init__(self):
+        self.audio = types.SimpleNamespace(sessions=FakeSessions())
 
 
 class FakeWS:
@@ -147,9 +139,6 @@ def make_settings(**overrides) -> Settings:
         mistral_agent_id="ag_test",
         follow_up_timeout_ms=80,
         max_session_duration_ms=10000,
-        turn_flush_timeout_ms=50,
-        mistral_connect_attempts=1,
-        mistral_connect_backoff_base_ms=1,
     )
     defaults.update(overrides)
     return Settings(**defaults)
@@ -165,10 +154,7 @@ async def wait_until(predicate, timeout: float = 2.0, interval: float = 0.005):
 
 
 def sent_types(ws: FakeWS) -> list[str]:
-    types_ = []
-    for raw in ws.sent_text:
-        types_.append(json.loads(raw)["type"])
-    return types_
+    return [json.loads(raw)["type"] for raw in ws.sent_text]
 
 
 def sent_phases(ws: FakeWS) -> list[str]:
@@ -187,163 +173,211 @@ def sent_end_reason(ws: FakeWS) -> str | None:
     return None
 
 
-@pytest.fixture
-def fakes(monkeypatch):
-    stt = FakeSTT()
-    tts_connections: list[FakeTTS] = []
-
-    async def fake_connect_stt(client, settings):
-        return stt
-
-    async def fake_connect_tts(client, settings):
-        conn = FakeTTS()
-        tts_connections.append(conn)
-        return conn
-
-    monkeypatch.setattr(session_module, "connect_stt", fake_connect_stt)
-    monkeypatch.setattr(session_module, "connect_tts", fake_connect_tts)
-    monkeypatch.setattr(session_module, "AgentConversation", FakeConversation)
-    FakeConversation.answers = []
-    FakeConversation.instances = []
-    FakeTTS.delta_delay = 0.0
-    return types.SimpleNamespace(stt=stt, tts_connections=tts_connections)
-
-
-def run_session(ws: FakeWS, settings: Settings) -> tuple[asyncio.Task, VoiceSession]:
-    session = VoiceSession(ws=ws, settings=settings, client=None, session_id="test1")
+def run_session(ws: FakeWS, settings: Settings, client: FakeClient):
+    session = VoiceSession(ws=ws, settings=settings, client=client, session_id="test1")
     return asyncio.create_task(session.run()), session
+
+
+async def start_connected(ws: FakeWS, settings: Settings, client: FakeClient):
+    """Run a session until the fake agent session is connected."""
+    task, session = run_session(ws, settings, client)
+    await wait_until(lambda: client.audio.sessions.session is not None)
+    agent = client.audio.sessions.session
+    await wait_until(lambda: agent.connected)
+    await wait_until(lambda: len(ws.sent_text) >= 2)  # session_start + phase
+    return task, session, agent
 
 
 # --------------------------------------------------------------------- tests
 
 
 @pytest.mark.asyncio
-async def test_full_turn_pipeline_and_follow_up_timeout(fakes):
+async def test_full_turn_pipeline_and_follow_up_timeout():
+    client = FakeClient()
     settings = make_settings()
-    ws = FakeWS(incoming=[{"bytes": b"\x00\x01" * 320}])  # one 20 ms chunk
-    task, session = run_session(ws, settings)
+    ws = FakeWS(incoming=[{"bytes": b"\x00\x01" * 320}])  # one 20 ms chunk @16 kHz
+    task, session, agent = await start_connected(ws, settings, client)
 
-    await wait_until(lambda: len(ws.sent_text) >= 1)
     assert json.loads(ws.sent_text[0])["type"] == "session_start"
+    assert sent_phases(ws) == ["listening"]
+    # Session init used the saved agent with the custom audio interface.
+    init_kwargs = client.audio.sessions.init_kwargs
+    assert init_kwargs["agent_id"] == "ag_test"
+    assert "agent_version" not in init_kwargs
+    assert "tts" not in init_kwargs
+    assert "turn" not in init_kwargs  # barge_in=true -> inherit agent config
 
-    # User speaks: turn.start, text deltas, turn.end.
-    fakes.stt.push(ev("turn.start", time_s=0.1))
-    fakes.stt.push(ev("transcription.text.delta", text="Hallo"))
-    fakes.stt.push(ev("transcription.text.delta", text=" Welt"))
-    fakes.stt.push(ev("turn.end", time_s=1.0, end_reason="silence"))
+    # Uplink: satellite PCM 16 kHz -> SDK 48 kHz (320 samples -> ~957).
+    await wait_until(lambda: len(agent.received_audio) >= 1)
+    assert abs(len(agent.received_audio[0]) - 957 * 2) <= 2
 
-    # Agent answer streams into TTS, audio flows to the satellite.
-    FakeConversation.answers = [["Hallo", " zurück"]]
-    await wait_until(lambda: len(ws.sent_bytes) >= 2)
-    assert fakes.stt.sent_audio == [b"\x00\x01" * 320]
-    conversation = FakeConversation.instances[0]
-    await wait_until(lambda: conversation.turns == ["Hallo Welt"])
-    tts = fakes.tts_connections[0]
-    await wait_until(lambda: tts.received_text == ["Hallo", " zurück"])
-    assert tts.flushes == 1
-    assert sent_phases(ws) == ["listening", "thinking", "speaking", "listening"]
+    # No downlink while the agent is not speaking.
+    await session._audio.output_audio(b"\x01\x02" * 960)  # 20 ms @48 kHz
+    assert ws.sent_bytes == []
 
-    # No new turn within the follow-up window -> clean end.
+    # Agent turn: thinking -> speaking -> audio flows (48 kHz -> 24 kHz).
+    await agent.emit("agent_state_changed", ev(state="thinking", old_state="listening"))
+    await agent.emit("agent_state_changed", ev(state="speaking", old_state="thinking"))
+    await session._audio.output_audio(b"\x01\x02" * 960)
+    await wait_until(lambda: len(ws.sent_bytes) == 1)
+    assert len(ws.sent_bytes[0]) == 480 * 2  # 20 ms @24 kHz
+    assert sent_phases(ws) == ["listening", "thinking", "speaking"]
+
+    # Agent finished speaking -> follow-up window -> clean end.
+    await agent.emit("agent_state_changed", ev(state="listening", old_state="speaking"))
     await asyncio.wait_for(task, timeout=2)
     assert sent_end_reason(ws) == "follow_up_timeout"
-    assert fakes.stt.closed and tts.closed
+    assert agent.closed
+    assert sent_phases(ws)[-1] == "idle"
 
 
 @pytest.mark.asyncio
-async def test_barge_in_interrupts_playback(fakes):
-    # Slow synthesis so the first generation is still active when the
-    # user interrupts.
-    FakeTTS.delta_delay = 0.05
+async def test_barge_in_interrupts_playback():
+    client = FakeClient()
     settings = make_settings(follow_up_timeout_ms=5000)
     ws = FakeWS(incoming=[])
-    task, session = run_session(ws, settings)
-    await wait_until(lambda: len(ws.sent_text) >= 1)
+    task, session, agent = await start_connected(ws, settings, client)
 
-    # First turn: assistant starts speaking.
-    FakeConversation.answers = [["Erste", " Antwort", " mit"]]
-    fakes.stt.push(ev("turn.start", time_s=0.1))
-    fakes.stt.push(ev("transcription.text.delta", text="erste frage"))
-    fakes.stt.push(ev("turn.end", time_s=1.0, end_reason="silence"))
-    await wait_until(lambda: len(ws.sent_bytes) >= 1)
-    first_tts = fakes.tts_connections[0]
-    assert sent_phases(ws)[-1] == "speaking"
+    await agent.emit("agent_state_changed", ev(state="thinking", old_state="listening"))
+    await agent.emit("agent_state_changed", ev(state="speaking", old_state="thinking"))
+    await session._audio.output_audio(b"\x01\x02" * 960)
+    await wait_until(lambda: len(ws.sent_bytes) == 1)
 
     # User speaks over the assistant -> barge-in.
-    fakes.stt.push(ev("turn.start", time_s=2.0))
+    await agent.emit(
+        "transcript", ev(id="u1", role="user", content="stopp", final=False)
+    )
     await wait_until(lambda: "barge_in" in sent_types(ws))
-    assert first_tts.closed  # generation cancelled server-side
     assert sent_phases(ws)[-1] == "listening"
 
-    # The new turn is answered on a fresh TTS connection.
-    FakeConversation.answers = [["Zweite", " Antwort"]]
-    fakes.stt.push(ev("transcription.text.delta", text="zweite frage"))
-    fakes.stt.push(ev("turn.end", time_s=3.0, end_reason="silence"))
-    await wait_until(lambda: len(fakes.tts_connections) == 2)
-    second_tts = fakes.tts_connections[1]
-    await wait_until(lambda: second_tts.received_text == ["Zweite", " Antwort"])
-    conversation = FakeConversation.instances[0]
-    assert conversation.turns == ["erste frage", "zweite frage"]
+    # Remaining chunks of the interrupted reply are dropped.
+    await session._audio.output_audio(b"\x01\x02" * 960)
+    await asyncio.sleep(0.05)
+    assert len(ws.sent_bytes) == 1
+
+    # The next agent reply is forwarded again.
+    await agent.emit("agent_state_changed", ev(state="speaking", old_state="listening"))
+    await session._audio.output_audio(b"\x01\x02" * 960)
+    await wait_until(lambda: len(ws.sent_bytes) == 2)
 
     # End via satellite bye.
     ws.feed({"text": json.dumps({"type": "bye"})})
     await asyncio.wait_for(task, timeout=2)
     assert sent_end_reason(ws) == "satellite_bye"
-    assert second_tts.closed and fakes.stt.closed
+    assert agent.closed
 
 
 @pytest.mark.asyncio
-async def test_satellite_disconnect_closes_everything(fakes):
+async def test_satellite_disconnect_closes_everything():
+    client = FakeClient()
     settings = make_settings()
     ws = FakeWS(incoming=[None])  # immediate disconnect
-    task, session = run_session(ws, settings)
+    task, session = run_session(ws, settings, client)
     await asyncio.wait_for(task, timeout=2)
     assert sent_end_reason(ws) == "satellite_disconnected"
-    assert fakes.stt.closed
-    assert all(conn.closed for conn in fakes.tts_connections)
+    assert client.audio.sessions.session.closed
 
 
 @pytest.mark.asyncio
-async def test_max_duration_budget(fakes):
+async def test_max_duration_budget():
+    client = FakeClient()
     settings = make_settings(max_session_duration_ms=60, follow_up_timeout_ms=60000)
     ws = FakeWS(incoming=[])
-    task, session = run_session(ws, settings)
+    task, session = run_session(ws, settings, client)
     await asyncio.wait_for(task, timeout=2)
     assert sent_end_reason(ws) == "max_duration"
 
 
 @pytest.mark.asyncio
-async def test_mistral_connect_failure_ends_cleanly(fakes, monkeypatch):
-    async def failing_connect(client, settings):
-        raise RuntimeError("boom")
-
-    monkeypatch.setattr(session_module, "connect_stt", failing_connect)
+async def test_agent_start_failure_ends_cleanly():
+    client = FakeClient()
+    client.audio.sessions.fail_with = RuntimeError("boom")
     settings = make_settings()
     ws = FakeWS(incoming=[])
-    task, session = run_session(ws, settings)
+    task, session = run_session(ws, settings, client)
     await asyncio.wait_for(task, timeout=2)
     assert sent_end_reason(ws) == "mistral_connect_failed"
     assert "error" in sent_phases(ws)
-    assert any(
-        json.loads(raw)["type"] == "error" for raw in ws.sent_text
-    )
+    assert any(json.loads(raw)["type"] == "error" for raw in ws.sent_text)
 
 
 @pytest.mark.asyncio
-async def test_empty_turn_is_ignored(fakes):
-    settings = make_settings(follow_up_timeout_ms=60)
+async def test_fatal_agent_error_ends_session():
+    client = FakeClient()
+    settings = make_settings(follow_up_timeout_ms=60000)
     ws = FakeWS(incoming=[])
-    task, session = run_session(ws, settings)
-    await wait_until(lambda: len(ws.sent_text) >= 1)
+    task, session, agent = await start_connected(ws, settings, client)
 
-    # Noise trigger: turn without any transcribed text.
-    fakes.stt.push(ev("turn.start", time_s=0.1))
-    fakes.stt.push(ev("turn.end", time_s=0.5, end_reason="silence"))
-    await asyncio.sleep(0.1)
-    assert FakeConversation.instances[0].turns == []
-    assert fakes.tts_connections[0].received_text == []
+    await agent.emit(
+        "error", ev(message="tool exploded", fatal=True, code="agent_error")
+    )
+    await asyncio.wait_for(task, timeout=2)
+    assert sent_end_reason(ws) == "agent_error"
+    assert sent_phases(ws)[-1] == "error"
+    assert agent.closed
 
-    # No speech happened, so no follow-up timer is armed; the satellite
-    # ends the session.
+
+@pytest.mark.asyncio
+async def test_agent_side_session_end():
+    client = FakeClient()
+    settings = make_settings(follow_up_timeout_ms=60000)
+    ws = FakeWS(incoming=[])
+    task, session, agent = await start_connected(ws, settings, client)
+
+    # Agent closes the session server-side (e.g. inactivity timeout).
+    await agent.close()
+    await asyncio.wait_for(task, timeout=2)
+    assert sent_end_reason(ws) == "agent_ended"
+    assert sent_phases(ws)[-1] == "idle"
+
+
+@pytest.mark.asyncio
+async def test_session_option_overrides():
+    client = FakeClient()
+    settings = make_settings(
+        mistral_voice_id="voice_x",
+        mistral_agent_version="3",
+        barge_in=False,
+    )
+    ws = FakeWS(incoming=[])
+    task, session, agent = await start_connected(ws, settings, client)
+    init_kwargs = client.audio.sessions.init_kwargs
+    assert init_kwargs["tts"] == {"voice_id": "voice_x"}
+    assert init_kwargs["agent_version"] == 3
+    assert init_kwargs["turn"] == {"allow_interruptions": False}
     ws.feed({"text": json.dumps({"type": "bye"})})
     await asyncio.wait_for(task, timeout=2)
-    assert sent_end_reason(ws) == "satellite_bye"
+
+
+# ---------------------------------------------------------------- resampler
+
+
+def test_resampler_uplink_16k_to_48k():
+    resampler = PcmResampler(16000, 48000)
+    out = resampler.push(b"\x00\x01" * 320)  # 320 samples @16 kHz
+    # ~3x samples; exact count varies by one with float position accumulation.
+    assert abs(len(out) - 957 * 2) <= 2
+    # Streaming total converges to the 3x ratio.
+    total = len(out)
+    for _ in range(9):
+        total += len(resampler.push(b"\x00\x01" * 320))
+    assert abs(total - 3 * 320 * 10 * 2) <= 3 * 2
+
+
+def test_resampler_downlink_48k_to_24k():
+    resampler = PcmResampler(48000, 24000)
+    out = resampler.push(b"\x01\x02" * 960)  # 960 samples @48 kHz
+    assert len(out) == 480 * 2  # exact 2:1 decimation
+
+
+def test_resampler_chunked_equals_contiguous():
+    data = b"".join(
+        int(i % 1000).to_bytes(2, "little", signed=True) for i in range(2000)
+    )
+    whole = PcmResampler(16000, 48000).push(data)
+    chunked = PcmResampler(16000, 48000)
+    parts = b""
+    for i in range(0, len(data), 640):
+        parts += chunked.push(data[i : i + 640])
+    # Chunk boundaries may shift the anchor by one sample, not more.
+    assert abs(len(whole) - len(parts)) <= 2
