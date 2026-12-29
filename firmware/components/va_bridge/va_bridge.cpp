@@ -127,6 +127,7 @@ void VaBridge::dump_config() {
   ESP_LOGCONFIG(TAG, "  URL: %s", this->url_.c_str());
   ESP_LOGCONFIG(TAG, "  Token: %s", this->token_.empty() ? "not set" : "set");
   ESP_LOGCONFIG(TAG, "  Barge-in (full duplex): %s", YESNO(this->barge_in_));
+  ESP_LOGCONFIG(TAG, "  Downlink sample rate: %u Hz", (unsigned) this->playback_sample_rate_);
   ESP_LOGCONFIG(TAG, "  Connected: %s", YESNO(this->ws_connected_));
   ESP_LOGCONFIG(TAG, "  Streaming: %s", YESNO(this->streaming_));
 }
@@ -191,7 +192,6 @@ void VaBridge::begin_streaming_() {
   this->clear_mic_queue_();
   this->playback_started_ = false;
   this->playback_first_byte_ms_ = 0;
-  this->playback_sample_rate_ = 24000;  // refined by session_start message
   this->last_mic_frame_ms_ = millis();
 
   // Tell the resampler speaker what format the downlink arrives in; the
@@ -362,7 +362,7 @@ void VaBridge::on_ws_event(int32_t event_id, void *event_data) {
                          &this->audio_fill_, &this->audio_mux_,
                          reinterpret_cast<const uint8_t *>(data->data_ptr),
                          data->data_len);
-        if (!this->playback_started_) {
+        if (!this->playback_started_ && this->playback_first_byte_ms_ == 0) {
           this->playback_first_byte_ms_ = millis();
         }
       }
@@ -385,12 +385,14 @@ void VaBridge::handle_text_message_(const std::string &msg) {
   if (type == "session_start") {
     uint32_t rate = 0;
     if (parse_uint_after_key(msg, "\"tts_sample_rate\"", rate) && rate >= 8000 && rate <= 48000) {
-      this->playback_sample_rate_ = rate;
-      if (this->speaker_ != nullptr) {
-        audio::AudioStreamInfo info(16, 1, rate);
-        this->speaker_->stop();
-        this->speaker_->set_audio_stream_info(info);
-        this->speaker_->start();
+      if (rate != this->playback_sample_rate_) {
+        ESP_LOGE(TAG, "session_start sample rate %u does not match configured rate %u",
+                 (unsigned) rate, (unsigned) this->playback_sample_rate_);
+        this->stop_session();
+        for (auto *t : this->error_triggers_) {
+          t->trigger(std::string("sample_rate_mismatch"));
+        }
+        return;
       }
       ESP_LOGI(TAG, "session_start: tts_sample_rate=%u", (unsigned) rate);
     }
@@ -440,12 +442,9 @@ void VaBridge::flush_playback_() {
   portEXIT_CRITICAL(&this->audio_mux_);
   this->playback_started_ = false;
   this->playback_first_byte_ms_ = 0;
-  // Stop/start flushes the speaker's own ring and the downstream chain.
+  // The next audio block restarts the speaker after the asynchronous stop.
   if (this->speaker_ != nullptr && !this->speaker_->is_stopped()) {
-    audio::AudioStreamInfo info(16, 1, this->playback_sample_rate_);
     this->speaker_->stop();
-    this->speaker_->set_audio_stream_info(info);
-    this->speaker_->start();
   }
 }
 
@@ -514,7 +513,7 @@ void VaBridge::audio_task_() {
 }
 
 bool VaBridge::drain_audio_() {
-  if (this->speaker_ == nullptr || this->speaker_->is_stopped()) {
+  if (this->speaker_ == nullptr) {
     return false;
   }
   size_t fill;
@@ -538,7 +537,6 @@ bool VaBridge::drain_audio_() {
         now - this->playback_first_byte_ms_ < kPlaybackPrebufferDeadlineMs) {
       return false;
     }
-    this->playback_started_ = true;
   }
 
   uint8_t chunk[1024];
@@ -547,14 +545,23 @@ bool VaBridge::drain_audio_() {
   if (len == 0) {
     return false;
   }
-  size_t accepted = this->speaker_->play(chunk, len);
+  size_t accepted = this->speaker_->play(chunk, len, pdMS_TO_TICKS(100));
+  if (accepted > 0 && !this->playback_started_) {
+    this->playback_started_ = true;
+    ESP_LOGI(TAG, "playback started: %u Hz", (unsigned) this->playback_sample_rate_);
+  }
   if (accepted < len) {
     // Speaker chain full: re-queue the rest at the head.
     portENTER_CRITICAL(&this->audio_mux_);
     size_t rest = len - accepted;
     if (this->audio_fill_ + rest <= kAudioBufBytes) {
-      this->audio_head_ = (this->audio_head_ + kAudioBufBytes - rest) % kAudioBufBytes;
-      std::memcpy(this->audio_buf_ + this->audio_head_, chunk + accepted, rest);
+      size_t head = (this->audio_head_ + kAudioBufBytes - rest) % kAudioBufBytes;
+      size_t first = std::min(rest, kAudioBufBytes - head);
+      std::memcpy(this->audio_buf_ + head, chunk + accepted, first);
+      if (rest > first) {
+        std::memcpy(this->audio_buf_, chunk + accepted + first, rest - first);
+      }
+      this->audio_head_ = head;
       this->audio_fill_ += rest;
     }
     portEXIT_CRITICAL(&this->audio_mux_);

@@ -5,7 +5,8 @@ Protocol (see server/app/protocol.py):
   uplink   binary frames: PCM16LE mono at the microphone source sample rate
            text  {"type": "hello", "follow_up_timeout_ms": N}  (once per session)
            text  {"type": "bye"}                                (local stop)
-  downlink binary frames: TTS PCM16LE mono at the rate announced in session_start
+  downlink binary frames: TTS PCM16LE mono at the configured sample rate,
+           which session_start verifies
            text  session_start / phase / barge_in / end / error
 
 No Home Assistant API dependency: this component is a plain ESPHome component
@@ -16,7 +17,7 @@ import esphome.codegen as cg
 import esphome.config_validation as cv
 from esphome import automation
 from esphome.components import microphone, speaker
-from esphome.const import CONF_ID, CONF_TRIGGER_ID, CONF_URL
+from esphome.const import CONF_ID, CONF_SAMPLE_RATE, CONF_TRIGGER_ID, CONF_URL
 
 CODEOWNERS = ["@you"]
 DEPENDENCIES = ["network", "microphone", "speaker"]
@@ -67,6 +68,9 @@ CONFIG_SCHEMA = cv.All(
             ),
             cv.Required(CONF_SPEAKER): cv.use_id(speaker.Speaker),
             cv.Optional(CONF_BARGE_IN, default=False): cv.boolean,
+            cv.Optional(CONF_SAMPLE_RATE, default=24000): cv.int_range(
+                min=8000, max=48000
+            ),
             cv.Optional(CONF_FOLLOW_UP_TIMEOUT_MS, default=8000): cv.int_range(
                 min=0, max=60000
             ),
@@ -105,6 +109,7 @@ async def to_code(config):
     cg.add(var.set_url(config[CONF_URL]))
     cg.add(var.set_token(config[CONF_TOKEN]))
     cg.add(var.set_barge_in(config[CONF_BARGE_IN]))
+    cg.add(var.set_sample_rate(config[CONF_SAMPLE_RATE]))
     cg.add(var.set_follow_up_timeout_ms(config[CONF_FOLLOW_UP_TIMEOUT_MS]))
 
     mic_source = await microphone.microphone_source_to_code(

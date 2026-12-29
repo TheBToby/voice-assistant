@@ -33,6 +33,7 @@ class VaBridge : public Component {
   void set_url(const std::string &url) { this->url_ = url; }
   void set_token(const std::string &token) { this->token_ = token; }
   void set_barge_in(bool barge_in) { this->barge_in_ = barge_in; }
+  void set_sample_rate(uint32_t rate) { this->playback_sample_rate_ = rate; }
   void set_follow_up_timeout_ms(uint32_t ms) { this->follow_up_timeout_ms_ = ms; }
   void set_microphone_source(microphone::MicrophoneSource *mic) { this->mic_source_ = mic; }
   void set_speaker(speaker::Speaker *spk) { this->speaker_ = spk; }

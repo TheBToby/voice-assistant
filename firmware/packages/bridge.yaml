@@ -9,6 +9,7 @@ va_bridge:
   url: ${bridge_url}
   token: ${bridge_token}
   barge_in: ${barge_in}
+  sample_rate: ${tts_sample_rate}
   follow_up_timeout_ms: ${follow_up_timeout_ms}
   microphone:
     microphone: i2s_mics

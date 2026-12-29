@@ -194,7 +194,7 @@ externe `va_bridge`-Komponente lädt der Builder zur Compile-Zeit von GitHub.
    | `wake_word_model` / `wake_word_id` | Start-Wake-Word-Modell und zugehörige ID | Okay Nabu / `okay_nabu` |
    | `stop_wake_word_model` / `stop_wake_word_probability_cutoff` | Internes Stop-Modell nur bei Pending/aktiver Session; konservativer Cutoff | Stop / `0.95` |
    | `mic_gain_factor` | Mikrofon-Gain (Wake-Word-Kanal) | `1` |
-   | `tts_sample_rate` | Downlink-Rate (wie `SATELLITE_DOWNLINK_SAMPLE_RATE`) | `24000` |
+   | `tts_sample_rate` | Feste Downlink-Rate; muss exakt `SATELLITE_DOWNLINK_SAMPLE_RATE` entsprechen | `24000` |
    | `barge_in` | Full-Duplex-Barge-in; `false` sperrt den Uplink während Antworten | `false` |
    | `follow_up_timeout_ms` | Follow-up-Fenster pro Session | `8000` |
    | `led_*` / `mic_mute_leds` | LED-Farben, Standardhelligkeit, Mute-Positionen | siehe Datei |
@@ -256,7 +256,10 @@ wird beim Boot gelesen und ESPHome wartet darauf (on_boot-Logik in
    `websocket connected` erscheinen. Die Bridge öffnet erst jetzt die
    WebSocket-Verbindung; vor der Erkennung findet kein Audio-Streaming statt.
    Ein zweites „Okay Nabu“ während der Session darf sie nicht beenden.
-5. Eine Frage stellen: Die Mistral-Antwort muss hörbar sein. Die LED-Phasen
+5. Eine Frage stellen: Die Mistral-Antwort muss hörbar sein. Im Firmware-Log
+   müssen `session_start: tts_sample_rate=24000` und nach den ersten akzeptierten
+   Audio-Bytes `playback started: 24000 Hz` erscheinen; die Bridge protokolliert
+   zusätzlich `metric wake_to_first_audio_ms=...`. Die LED-Phasen
    Listening/Thinking/Speaking und anschließend Idle müssen zur Bridge passen.
    Umgebungsgeräusche und fremde Stimmen dürfen bei `barge_in: "false"` und
    `BARGE_IN=false` die laufende Antwort nicht über Barge-in abbrechen.
@@ -293,7 +296,7 @@ Studio-Agenten.
 | `HOST` / `PORT` | nein | `0.0.0.0` / `8000` | Bind-Adresse im Container |
 | `BRIDGE_PORT` | nein | `8000` | Publishter Host-Port (Compose) |
 | `SATELLITE_SAMPLE_RATE` | nein | `16000` | Uplink-Rate (muss zur Firmware passen); Bridge resampelt nach 48 kHz |
-| `SATELLITE_DOWNLINK_SAMPLE_RATE` | nein | `24000` | Downlink-Rate; wird dem Satelliten in `session_start` angesagt |
+| `SATELLITE_DOWNLINK_SAMPLE_RATE` | nein | `24000` | Downlink-Rate; `session_start` prüft sie gegen `tts_sample_rate` der Firmware; eine Abweichung bricht die Session mit klarer Log-Meldung ab |
 | `SATELLITE_AUTH_TOKEN` | nein | leer | Shared Token; Satellit via `?token=` |
 | `FOLLOW_UP_TIMEOUT_MS` | nein | `8000` | Follow-up-Fenster (pro Session vom Satellit überschreibbar) |
 | `MAX_SESSION_DURATION_MS` | nein | `120000` | Hartes Session-Budget |
@@ -362,6 +365,16 @@ python3 -m venv .venv
 .venv/bin/python -m pytest -q                    # Pipeline-Tests (Fakes)
 .venv/bin/python -u tests/smoke_inprocess.py     # Health, Auth, WS-Guard, Fehlerpfade
 ```
+
+**Firmware-Host-Tests** (mit `g++`, ohne ESPHome-Compile):
+
+```bash
+python3 firmware/tests/host/run.py --sanitize
+```
+
+Sie kompilieren die echte `va_bridge.cpp` gegen Host-Stubs und prüfen unter
+anderem Speaker-Restart, verlustfreies Audio-Requeue und die Sample-Rate-
+Prüfung. `--sanitize` aktiviert AddressSanitizer und UndefinedBehaviorSanitizer.
 
 **Firmware statisch prüfen**: YAML-Syntax, Package-Reihenfolge, eindeutige IDs,
 vorhandene referenzierte Hardware-IDs und das Fehlen verbotener
