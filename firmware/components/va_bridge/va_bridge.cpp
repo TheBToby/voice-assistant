@@ -133,7 +133,8 @@ void VaBridge::dump_config() {
 
 void VaBridge::loop() {
   // Mic starvation warning while a session is live.
-  if (this->streaming_ && this->ws_connected_ && this->mic_source_ != nullptr) {
+  if (this->streaming_ && this->ws_connected_ && !this->uplink_blocked_() &&
+      this->mic_source_ != nullptr) {
     const uint32_t now = millis();
     if (this->last_mic_frame_ms_ != 0 && now - this->last_mic_frame_ms_ > 1000 &&
         now - this->mic_warn_ms_ > 5000) {
