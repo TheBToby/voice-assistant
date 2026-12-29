@@ -1,18 +1,5 @@
 # =============================================================================
-# Bridge wake word handler.
-#
-# Mirrors the base repo's pipecat-wake.yaml pattern: the wake word handler
-# lives in its own file and must be included AFTER bridge.yaml (which defines
-# the micro_wake_word engine and the va_bridge component). Include both files
-# or the device will not react to wake words.
-#
-# Behavior:
-#   - muted microphone          -> detection ignored
-#   - detection within ${wake_debounce_ms} of the previous one -> ignored
-#     (microWakeWord keeps running after a detection and one utterance can
-#     fire a second detection ~150 ms later)
-#   - session already running   -> the wake word stops the session
-#   - otherwise                 -> wake sound (if enabled) + va_bridge.start
+# Bridge wake word handler. Include this file after bridge.yaml.
 # =============================================================================
 
 globals:
@@ -25,7 +12,9 @@ micro_wake_word:
   on_wake_word_detected:
     - if:
         condition:
-          switch.is_off: mic_mute_switch
+          and:
+            - switch.is_off: mic_mute_switch
+            - lambda: return id(api_id).is_connected() && !id(init_in_progress);
         then:
           - if:
               condition:
@@ -41,7 +30,6 @@ micro_wake_word:
                     condition:
                       va_bridge.connected: bridge_va
                     then:
-                      # Wake word during a running session: stop it.
                       - logger.log:
                           level: INFO
                           format: "Wake word: stopping the running session"
@@ -61,4 +49,13 @@ micro_wake_word:
         else:
           - logger.log:
               level: INFO
-              format: "Wake word ignored: microphone is muted"
+              format: "Wake word ignored: microphone is muted or the API is not ready"
+
+script:
+  - id: !extend wake_word_start_hook
+    then:
+      - if:
+          condition:
+            switch.is_on: beam_lock_enabled
+          then:
+            - lambda: id(respeaker).lock_beam();

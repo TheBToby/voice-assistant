@@ -12,14 +12,13 @@
 #      to your fork (the packages and the va_bridge component are loaded
 #      from there at compile time).
 #   2. Create `secrets.yaml` next to this file (see secrets.yaml.example)
-#      with your WiFi credentials, OTA password and optionally the bridge
-#      token.
+#      with your WiFi credentials, OTA password, bridge token, API encryption
+#      key and Sendspin pairing code.
 #   3. Start the bridge server (docker compose up, see README) and set
 #      `bridge_url` to its address.
 #
-# Requires ESPHome 2026.12 or newer (the satellite core sets min_version).
-# No `api:` section: the satellite never talks to Home Assistant at runtime;
-# Home Assistant is only the build tool.
+# Requires ESPHome 2026.11 or newer. The native API exposes device entities;
+# conversation audio still uses only va_bridge and the Mistral bridge.
 # =============================================================================
 
 substitutions:
@@ -43,6 +42,10 @@ substitutions:
   # Shared token, must match SATELLITE_AUTH_TOKEN on the bridge.
   # Empty if the bridge runs without a token (trusted LAN).
   bridge_token: !secret bridge_token
+
+  # --- Native Home Assistant API and non-voice media ------------------------
+  api_port: 6053
+  sendspin_pairing_code: !secret sendspin_pairing_code
 
   # --- Wake word ------------------------------------------------------------
   # microWakeWord model JSON. Default: the standard "Okay Nabu" model.
@@ -132,6 +135,11 @@ ota:
     id: ota_esphome
     password: !secret ota_password
 
+api:
+  port: ${api_port}
+  encryption:
+    key: !secret api_key
+
 i2c:
   - id: internal_i2c
     sda: GPIO5
@@ -143,10 +151,6 @@ psram:
   mode: octal
   speed: 80MHz
   ignore_not_found: false
-
-# No `api:` section on purpose: the satellite communicates exclusively with
-# the bridge server (va_bridge component). Home Assistant is only the build
-# tool (ESPHome Device Builder) and the OTA target.
 
 packages:
   # 1. Board hardware: I2S buses (XVF3800 is clock master, ESP32 runs as
@@ -160,7 +164,7 @@ packages:
 
   # 2. Satellite core base: phase id substitutions, globals
   #    (voice_assistant_phase, init_in_progress), WiFi LED hooks, buttons.
-  #    Its `api:` block is removed in bridge-base.yaml.
+  #    Its native API block is retained and encrypted in this device file.
   core_base:
     url: https://github.com/formatBCE/Respeaker-Lite-ESPHome-integration
     ref: ${respeaker_lite_ref}
@@ -168,8 +172,7 @@ packages:
     files:
       - packages/core/base.yaml
 
-  # 3. Our glue: external components, `api: !remove`, sounds, switches,
-  #    play_sound script.
+  # 3. Our glue: external components, API readiness, sounds, media and switches.
   bridge_base:
     url: ${voice_assistant_repo}
     ref: ${voice_assistant_ref}
@@ -193,8 +196,7 @@ packages:
     files:
       - firmware/packages/bridge.yaml
 
-  # 6. Wake word handler — must come LAST (after bridge.yaml), the same
-  #    ordering rule as the base repo's pipecat.yaml / pipecat-wake.yaml.
+  # 6. Wake word handler — must come LAST, after bridge.yaml.
   bridge_wake:
     url: ${voice_assistant_repo}
     ref: ${voice_assistant_ref}
