@@ -36,6 +36,7 @@ external_components:
       type: git
       url: ${voice_assistant_repo}
       ref: ${voice_assistant_ref}
+      path: firmware/components
     components:
       - va_bridge
     refresh: 0s
