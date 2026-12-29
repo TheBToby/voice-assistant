@@ -72,6 +72,8 @@ class VaBridge : public Component {
   bool drain_audio_();
   void handle_text_message_(const std::string &msg);
   void flush_playback_();
+  void clear_mic_queue_();
+  bool uplink_blocked_() const { return !this->barge_in_ && this->agent_speaking_; }
 
   int ws_send_bin_(const char *data, int len);
   int ws_send_text_(const char *data, int len);
@@ -84,7 +86,7 @@ class VaBridge : public Component {
 
   std::string url_;
   std::string token_;
-  bool barge_in_{true};
+  bool barge_in_{false};
   uint32_t follow_up_timeout_ms_{8000};
 
   microphone::MicrophoneSource *mic_source_{nullptr};
@@ -93,6 +95,7 @@ class VaBridge : public Component {
   void *ws_handle_{nullptr};
   std::atomic<bool> ws_connected_{false};
   std::atomic<bool> streaming_{false};
+  std::atomic<bool> agent_speaking_{false};
   bool start_pending_{false};
   bool setup_complete_{false};
 

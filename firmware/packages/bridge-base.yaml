@@ -37,7 +37,7 @@ api:
     - lambda: |-
         id(init_in_progress) = false;
     - script.execute: apply_wake_word_sensitivity
-    - micro_wake_word.start:
+    - script.execute: sync_wake_word_mode
     - lambda: |-
         id(voice_assistant_phase) = ${voice_assist_idle_phase_id};
     - script.execute: control_leds

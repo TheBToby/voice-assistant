@@ -1,9 +1,15 @@
 # =============================================================================
 # Bridge wake word handler. Include this file after bridge.yaml.
+# Idle listens for the configured start word; an active or pending session
+# listens only for the internal Stop model.
 # =============================================================================
 
 globals:
   - id: last_wake_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  - id: last_stop_ms
     type: uint32_t
     restore_value: no
     initial_value: '0'
@@ -12,29 +18,51 @@ micro_wake_word:
   on_wake_word_detected:
     - if:
         condition:
-          and:
-            - switch.is_off: mic_mute_switch
-            - lambda: return id(api_id).is_connected() && !id(init_in_progress);
+          lambda: return wake_word == "Stop" || wake_word == "stop";
         then:
           - if:
               condition:
-                lambda: |-
-                  uint32_t now = millis();
-                  if (id(last_wake_ms) != 0 && now - id(last_wake_ms) < ${wake_debounce_ms}) {
-                    return false;
-                  }
-                  id(last_wake_ms) = now;
-                  return true;
+                and:
+                  - switch.is_off: mic_mute_switch
+                  - lambda: return id(api_id).is_connected() && !id(init_in_progress);
+                  - lambda: return id(bridge_va).is_session_active();
               then:
                 - if:
                     condition:
-                      va_bridge.connected: bridge_va
+                      lambda: |-
+                        uint32_t now = millis();
+                        if (id(last_stop_ms) != 0 && now - id(last_stop_ms) < ${wake_debounce_ms}) {
+                          return false;
+                        }
+                        id(last_stop_ms) = now;
+                        return true;
                     then:
                       - logger.log:
                           level: INFO
-                          format: "Wake word: stopping the running session"
+                          format: "Stop wake word: stopping the running session"
                       - va_bridge.stop: bridge_va
-                    else:
+              else:
+                - logger.log:
+                    level: INFO
+                    format: "Stop wake word ignored: no active session, microphone muted or API not ready"
+        else:
+          - if:
+              condition:
+                and:
+                  - switch.is_off: mic_mute_switch
+                  - lambda: return id(api_id).is_connected() && !id(init_in_progress);
+                  - lambda: return !id(bridge_va).is_session_active();
+              then:
+                - if:
+                    condition:
+                      lambda: |-
+                        uint32_t now = millis();
+                        if (id(last_wake_ms) != 0 && now - id(last_wake_ms) < ${wake_debounce_ms}) {
+                          return false;
+                        }
+                        id(last_wake_ms) = now;
+                        return true;
+                    then:
                       - if:
                           condition:
                             switch.is_on: wake_sound
@@ -44,13 +72,14 @@ micro_wake_word:
                                 priority: true
                                 sound_file: "wake_word_triggered_sound"
                             - delay: 300ms
-                      - micro_wake_word.stop:
+                      - lambda: id(last_stop_ms) = 0;
                       - va_bridge.start: bridge_va
+                      - script.execute: sync_wake_word_mode
                       - script.execute: wake_word_start_hook
-        else:
-          - logger.log:
-              level: INFO
-              format: "Wake word ignored: microphone is muted or the API is not ready"
+              else:
+                - logger.log:
+                    level: INFO
+                    format: "Wake word ignored: session already active, microphone muted or API not ready"
 
 script:
   - id: !extend wake_word_start_hook

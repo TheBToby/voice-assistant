@@ -11,11 +11,12 @@ Mistral Voice Agents session):
     -> SatelliteAudioInterface (resample to downlink rate)
     -> satellite WS (PCM chunks forwarded immediately = streaming playback)
 
-Barge-in: handled by the session's turn configuration
-(turn.allow_interruptions, inherited from the saved agent). When the user
-speaks over the assistant (user transcript while speaking), the bridge tells
-the satellite to stop playback and drops outgoing chunks until the agent
-speaks again. No own VAD/interrupt handling.
+Barge-in: optional and disabled by default. When enabled, the session's turn
+configuration (turn.allow_interruptions, inherited from the saved agent) and
+user transcripts while speaking interrupt playback; the bridge tells the
+satellite to stop playback and drops outgoing chunks until the agent speaks
+again. When disabled, interruptions are forced off and transcripts cannot
+flush or truncate the reply. No own VAD/interrupt handling.
 
 Lifecycle: init() -> register handlers -> connect() -> wait()/done -> close()
 in finally. The session ends on follow-up timeout, max duration, satellite
@@ -318,7 +319,12 @@ class VoiceSession:
             return
         # User speech activity cancels a running follow-up window.
         self._cancel_follow_up()
-        if self._speaking and not self._interrupted and not self._done.is_set():
+        if (
+            self._settings.barge_in
+            and self._speaking
+            and not self._interrupted
+            and not self._done.is_set()
+        ):
             # Barge-in: the session's turn handling stops the agent's reply
             # server-side; here we stop satellite playback and drop the
             # remaining outgoing chunks until the agent speaks again.

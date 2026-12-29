@@ -55,7 +55,7 @@ va_bridge:
         decibel_reduction: 0
         duration: 1.0s
     - script.execute: control_leds
-    - script.execute: restart_wake_word_if_ready
+    - script.execute: sync_wake_word_mode
   on_error:
     - lambda: |-
         id(respeaker).unlock_beam();
@@ -65,7 +65,7 @@ va_bridge:
         decibel_reduction: 0
         duration: 1.0s
     - script.execute: control_leds
-    - script.execute: restart_wake_word_if_ready
+    - script.execute: sync_wake_word_mode
 
 micro_wake_word:
   id: mww
@@ -77,6 +77,10 @@ micro_wake_word:
   models:
     - model: ${wake_word_model}
       id: ${wake_word_id}
+    - model: ${stop_wake_word_model}
+      id: stop
+      internal: true
+      probability_cutoff: ${stop_wake_word_probability_cutoff}
   vad:
     probability_cutoff: 0.05
 
@@ -158,17 +162,50 @@ script:
             cutoff = 143;
           }
           id(${wake_word_id}).set_probability_cutoff(cutoff);
-  - id: restart_wake_word_if_ready
+  - id: sync_wake_word_mode
+    mode: restart
     then:
       - if:
           condition:
-            and:
-              - lambda: return id(api_id).is_connected() && !id(init_in_progress);
-              - lambda: return !id(bridge_va).is_session_active();
-              - not:
-                  micro_wake_word.is_running:
+            lambda: return id(api_id).is_connected() && !id(init_in_progress);
           then:
-            - micro_wake_word.start:
+            - if:
+                condition:
+                  lambda: return id(bridge_va).is_session_active();
+                then:
+                  - if:
+                      condition:
+                        lambda: return id(${wake_word_id}).is_enabled();
+                      then:
+                        - micro_wake_word.disable_model: ${wake_word_id}
+                  - if:
+                      condition:
+                        lambda: return !id(stop).is_enabled();
+                      then:
+                        - micro_wake_word.enable_model: stop
+                else:
+                  - if:
+                      condition:
+                        lambda: return id(stop).is_enabled();
+                      then:
+                        - micro_wake_word.disable_model: stop
+                  - if:
+                      condition:
+                        lambda: return !id(${wake_word_id}).is_enabled();
+                      then:
+                        - micro_wake_word.enable_model: ${wake_word_id}
+            - if:
+                condition:
+                  not:
+                    micro_wake_word.is_running:
+                then:
+                  - micro_wake_word.start:
+          else:
+            - if:
+                condition:
+                  micro_wake_word.is_running:
+                then:
+                  - micro_wake_word.stop:
 
 interval:
   - interval: 1s
@@ -178,4 +215,4 @@ interval:
           state: !lambda return id(bridge_va).is_connected();
   - interval: 10s
     then:
-      - script.execute: restart_wake_word_if_ready
+      - script.execute: sync_wake_word_mode

@@ -66,7 +66,7 @@ CONFIG_SCHEMA = cv.All(
                 max_channels=1,
             ),
             cv.Required(CONF_SPEAKER): cv.use_id(speaker.Speaker),
-            cv.Optional(CONF_BARGE_IN, default=True): cv.boolean,
+            cv.Optional(CONF_BARGE_IN, default=False): cv.boolean,
             cv.Optional(CONF_FOLLOW_UP_TIMEOUT_MS, default=8000): cv.int_range(
                 min=0, max=60000
             ),

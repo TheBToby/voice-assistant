@@ -173,6 +173,7 @@ void VaBridge::stop_session() {
   ESP_LOGI(TAG, "stopping session (local)");
   this->start_pending_ = false;
   this->end_streaming_();
+  this->flush_playback_();
   if (this->ws_connected_) {
     this->ws_send_text_(R"({"type":"bye"})", 15);
   }
@@ -185,6 +186,8 @@ void VaBridge::stop_session() {
 void VaBridge::begin_streaming_() {
   this->start_pending_ = false;
   this->streaming_ = true;
+  this->agent_speaking_ = false;
+  this->clear_mic_queue_();
   this->playback_started_ = false;
   this->playback_first_byte_ms_ = 0;
   this->playback_sample_rate_ = 24000;  // refined by session_start message
@@ -216,10 +219,14 @@ void VaBridge::begin_streaming_() {
 void VaBridge::end_streaming_() {
   this->streaming_ = false;
   this->start_pending_ = false;
+  this->agent_speaking_ = false;
   if (this->mic_source_ != nullptr) {
     this->mic_source_->stop();
   }
-  // Drop queued uplink audio of the finished session.
+  this->clear_mic_queue_();
+}
+
+void VaBridge::clear_mic_queue_() {
   portENTER_CRITICAL(&this->mic_mux_);
   this->mic_head_ = 0;
   this->mic_fill_ = 0;
@@ -390,13 +397,22 @@ void VaBridge::handle_text_message_(const std::string &msg) {
     std::string phase;
     if (parse_string_after_key(msg, "\"phase\"", phase)) {
       ESP_LOGD(TAG, "phase: %s", phase.c_str());
+      bool speaking = phase == "speaking";
+      bool was_speaking = this->agent_speaking_.exchange(speaking);
+      if (speaking && !was_speaking && !this->barge_in_) {
+        this->clear_mic_queue_();
+      }
       for (auto *t : this->phase_triggers_) {
         t->trigger(phase);
       }
     }
   } else if (type == "barge_in") {
-    ESP_LOGI(TAG, "barge-in: flushing playback");
-    this->flush_playback_();
+    if (this->barge_in_) {
+      ESP_LOGI(TAG, "barge-in: flushing playback");
+      this->flush_playback_();
+    } else {
+      ESP_LOGD(TAG, "barge-in ignored: disabled in firmware");
+    }
   } else if (type == "end") {
     std::string reason;
     parse_string_after_key(msg, "\"reason\"", reason);
@@ -435,7 +451,7 @@ void VaBridge::flush_playback_() {
 // ------------------------------------------------------------------ uplink
 
 void VaBridge::on_mic_data_(const microphone::AudioCapture &capture) {
-  if (!this->streaming_ || !this->ws_connected_) {
+  if (!this->streaming_ || !this->ws_connected_ || this->uplink_blocked_()) {
     return;
   }
   this->last_mic_frame_ms_ = millis();
@@ -451,10 +467,19 @@ void VaBridge::mic_tx_task_() {
       vTaskDelay(pdMS_TO_TICKS(20));
       continue;
     }
+    if (this->uplink_blocked_()) {
+      this->clear_mic_queue_();
+      vTaskDelay(pdMS_TO_TICKS(2));
+      continue;
+    }
     size_t len = this->ring_pop_(this->mic_buf_, kMicBufBytes, &this->mic_head_,
                                  &this->mic_fill_, &this->mic_mux_, chunk, sizeof(chunk));
     if (len == 0) {
       vTaskDelay(pdMS_TO_TICKS(2));
+      continue;
+    }
+    if (this->uplink_blocked_()) {
+      this->clear_mic_queue_();
       continue;
     }
     int sent = this->ws_send_bin_(reinterpret_cast<const char *>(chunk), (int) len);
