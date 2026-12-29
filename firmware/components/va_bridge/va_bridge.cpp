@@ -27,12 +27,36 @@ static void ws_event_trampoline(void *handler_args, esp_event_base_t /*base*/,
   }
 }
 
-// Minimal string extraction for our flat JSON control messages
-// (no JSON parser on the device): find `"key":"value"` / `"key":N`.
+// Minimal extraction for flat JSON control messages, with optional JSON whitespace.
+static void skip_json_whitespace(const std::string &msg, size_t &p) {
+  while (p < msg.size() &&
+         (msg[p] == ' ' || msg[p] == '\t' || msg[p] == '\r' || msg[p] == '\n')) {
+    p++;
+  }
+}
+
+static bool find_json_value(const std::string &msg, const char *key, size_t &p) {
+  size_t search_from = 0;
+  const size_t key_length = std::strlen(key);
+  while (search_from < msg.size()) {
+    p = msg.find(key, search_from);
+    if (p == std::string::npos) return false;
+    size_t cursor = p + key_length;
+    skip_json_whitespace(msg, cursor);
+    if (cursor < msg.size() && msg[cursor] == ':') {
+      p = cursor + 1;
+      skip_json_whitespace(msg, p);
+      return p < msg.size();
+    }
+    search_from = p + key_length;
+  }
+  return false;
+}
+
 static bool parse_string_after_key(const std::string &msg, const char *key, std::string &out) {
-  size_t p = msg.find(key);
-  if (p == std::string::npos) return false;
-  p += std::strlen(key);
+  size_t p = 0;
+  if (!find_json_value(msg, key, p) || msg[p] != '"') return false;
+  p++;
   size_t end = msg.find('"', p);
   if (end == std::string::npos) return false;
   out.assign(msg.data() + p, end - p);
@@ -40,9 +64,8 @@ static bool parse_string_after_key(const std::string &msg, const char *key, std:
 }
 
 static bool parse_uint_after_key(const std::string &msg, const char *key, uint32_t &out) {
-  size_t p = msg.find(key);
-  if (p == std::string::npos) return false;
-  p += std::strlen(key);
+  size_t p = 0;
+  if (!find_json_value(msg, key, p)) return false;
   uint32_t v = 0;
   bool any = false;
   while (p < msg.size() && msg[p] >= '0' && msg[p] <= '9') {
@@ -128,7 +151,7 @@ void VaBridge::start_session() {
     ESP_LOGW(TAG, "start_session ignored: component not ready");
     return;
   }
-  if (this->streaming_) {
+  if (this->streaming_ || this->start_pending_) {
     ESP_LOGW(TAG, "start_session ignored: session already active");
     return;
   }
@@ -144,7 +167,7 @@ void VaBridge::start_session() {
 }
 
 void VaBridge::stop_session() {
-  if (!this->streaming_ && !this->ws_connected_) {
+  if (!this->streaming_ && !this->ws_connected_ && !this->start_pending_) {
     return;
   }
   ESP_LOGI(TAG, "stopping session (local)");
@@ -296,13 +319,13 @@ void VaBridge::on_ws_event(int32_t event_id, void *event_data) {
         // Mistral session. Report the error, then reconnect with backoff; the
         // reconnect starts a fresh conversation automatically.
         this->end_streaming_();
+        this->start_pending_ = true;  // auto-restart on reconnect
         for (auto *t : this->error_triggers_) {
           t->trigger(std::string("connection_lost"));
         }
         for (auto *t : this->end_triggers_) {
           t->trigger(std::string("connection_lost"));
         }
-        this->start_pending_ = true;  // auto-restart on reconnect
         this->schedule_reconnect_();
       }
       break;
@@ -347,12 +370,13 @@ void VaBridge::on_ws_event(int32_t event_id, void *event_data) {
 
 void VaBridge::handle_text_message_(const std::string &msg) {
   std::string type;
-  if (!parse_string_after_key(msg, "\"type\":\"", type)) {
+  if (!parse_string_after_key(msg, "\"type\"", type)) {
+    ESP_LOGW(TAG, "invalid bridge control message: %s", msg.c_str());
     return;
   }
   if (type == "session_start") {
     uint32_t rate = 0;
-    if (parse_uint_after_key(msg, "\"tts_sample_rate\":", rate) && rate >= 8000 && rate <= 48000) {
+    if (parse_uint_after_key(msg, "\"tts_sample_rate\"", rate) && rate >= 8000 && rate <= 48000) {
       this->playback_sample_rate_ = rate;
       if (this->speaker_ != nullptr) {
         audio::AudioStreamInfo info(16, 1, rate);
@@ -364,7 +388,7 @@ void VaBridge::handle_text_message_(const std::string &msg) {
     }
   } else if (type == "phase") {
     std::string phase;
-    if (parse_string_after_key(msg, "\"phase\":\"", phase)) {
+    if (parse_string_after_key(msg, "\"phase\"", phase)) {
       ESP_LOGD(TAG, "phase: %s", phase.c_str());
       for (auto *t : this->phase_triggers_) {
         t->trigger(phase);
@@ -375,7 +399,7 @@ void VaBridge::handle_text_message_(const std::string &msg) {
     this->flush_playback_();
   } else if (type == "end") {
     std::string reason;
-    parse_string_after_key(msg, "\"reason\":\"", reason);
+    parse_string_after_key(msg, "\"reason\"", reason);
     ESP_LOGI(TAG, "session end from bridge: %s", reason.c_str());
     this->end_streaming_();
     this->close_ws_();
@@ -384,7 +408,7 @@ void VaBridge::handle_text_message_(const std::string &msg) {
     }
   } else if (type == "error") {
     std::string message;
-    parse_string_after_key(msg, "\"message\":\"", message);
+    parse_string_after_key(msg, "\"message\"", message);
     ESP_LOGW(TAG, "bridge error: %s", message.c_str());
     for (auto *t : this->error_triggers_) {
       t->trigger(message);

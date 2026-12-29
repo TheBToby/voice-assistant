@@ -48,6 +48,9 @@ class VaBridge : public Component {
   void stop_session();
   bool is_connected() const { return this->ws_connected_; }
   bool is_streaming() const { return this->streaming_; }
+  bool is_session_active() const {
+    return this->start_pending_ || this->streaming_ || this->ws_connected_;
+  }
 
   // Called by the esp_websocket_client event trampoline.
   void on_ws_event(int32_t event_id, void *event_data);

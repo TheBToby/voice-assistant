@@ -44,6 +44,7 @@ micro_wake_word:
                                 priority: true
                                 sound_file: "wake_word_triggered_sound"
                             - delay: 300ms
+                      - micro_wake_word.stop:
                       - va_bridge.start: bridge_va
                       - script.execute: wake_word_start_hook
         else:

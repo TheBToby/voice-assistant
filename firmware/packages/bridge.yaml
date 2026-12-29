@@ -55,6 +55,7 @@ va_bridge:
         decibel_reduction: 0
         duration: 1.0s
     - script.execute: control_leds
+    - script.execute: restart_wake_word_if_ready
   on_error:
     - lambda: |-
         id(respeaker).unlock_beam();
@@ -64,6 +65,7 @@ va_bridge:
         decibel_reduction: 0
         duration: 1.0s
     - script.execute: control_leds
+    - script.execute: restart_wake_word_if_ready
 
 micro_wake_word:
   id: mww
@@ -156,6 +158,17 @@ script:
             cutoff = 143;
           }
           id(${wake_word_id}).set_probability_cutoff(cutoff);
+  - id: restart_wake_word_if_ready
+    then:
+      - if:
+          condition:
+            and:
+              - lambda: return id(api_id).is_connected() && !id(init_in_progress);
+              - lambda: return !id(bridge_va).is_session_active();
+              - not:
+                  micro_wake_word.is_running:
+          then:
+            - micro_wake_word.start:
 
 interval:
   - interval: 1s
@@ -165,11 +178,4 @@ interval:
           state: !lambda return id(bridge_va).is_connected();
   - interval: 10s
     then:
-      - if:
-          condition:
-            and:
-              - lambda: return id(api_id).is_connected() && !id(init_in_progress);
-              - not:
-                  micro_wake_word.is_running:
-          then:
-            - micro_wake_word.start:
+      - script.execute: restart_wake_word_if_ready
