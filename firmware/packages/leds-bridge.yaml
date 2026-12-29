@@ -1,50 +1,160 @@
 # =============================================================================
-# LED ring package for the bridge satellite (standalone replacement for the
-# base repo's leds.yaml, which is coupled to the Home Assistant api component,
-# timers and the HA media player and therefore cannot be included without HA).
-#
-# The 12-LED ring of the XVF3800 is written over I2C via
-# `id(respeaker).set_led_ring(uint32_t colors[12])`, one 0xRRGGBB value per LED.
-#
-# States (driven by the `voice_assistant_phase` global that bridge.yaml sets
-# from the bridge phase messages):
-#   idle       -> ${led_color_idle}
-#   listening  -> ${led_color_listening}
-#   thinking   -> ${led_color_thinking}
-#   speaking   -> ${led_color_speaking}
-#   error      -> ${led_color_error}, blinking
-#   WiFi lost  -> ${led_color_error}
-#   muted      -> ${led_color_error} on ${mic_mute_leds}
-#
-# All colors and the brightness are substitutions: adjust them in the device
-# YAML without touching this file.
+# LED ring package for the bridge satellite. The ring is written through the
+# XVF3800 driver; the RGB light and color presets only control the YAML ring
+# renderer. No timer or Home Assistant voice entities are required.
 # =============================================================================
 
 substitutions:
-  led_brightness: "0.35"           # master brightness 0.0 - 1.0
-  led_color_idle: "0x001028"       # dim blue
-  led_color_listening: "0x0055FF"  # blue
-  led_color_thinking: "0xFF9900"   # amber
-  led_color_speaking: "0x00CC66"   # green
-  led_color_error: "0xFF0000"      # red
+  led_brightness: "0.35"
+  led_color_idle: "0x001028"
+  led_color_listening: "0x0055FF"
+  led_color_thinking: "0xFF9900"
+  led_color_speaking: "0x00CC66"
+  led_color_error: "0xFF0000"
   led_color_off: "0x000000"
-  mic_mute_leds: "1, 4, 7, 10"     # ring positions that turn red while muted
+  mic_mute_leds: "1, 4, 7, 10"
 
 globals:
   - id: led_error_blink_on
     type: bool
     restore_value: no
     initial_value: 'false'
+  - id: led_user_color_r
+    type: float
+    restore_value: yes
+    initial_value: '0.0'
+  - id: led_user_color_g
+    type: float
+    restore_value: yes
+    initial_value: '16.0'
+  - id: led_user_color_b
+    type: float
+    restore_value: yes
+    initial_value: '40.0'
+  - id: led_user_color_valid
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+  - id: led_user_brightness
+    type: float
+    restore_value: no
+    initial_value: '${led_brightness}'
+
+output:
+  - platform: template
+    id: led_ring_out_r
+    type: float
+    write_action:
+      - lambda: |-
+          return;
+  - platform: template
+    id: led_ring_out_g
+    type: float
+    write_action:
+      - lambda: |-
+          return;
+  - platform: template
+    id: led_ring_out_b
+    type: float
+    write_action:
+      - lambda: |-
+          return;
+
+light:
+  - platform: rgb
+    id: led_ring_light
+    name: "LED Ring"
+    icon: mdi:led-strip-variant
+    red: led_ring_out_r
+    green: led_ring_out_g
+    blue: led_ring_out_b
+    restore_mode: RESTORE_DEFAULT_ON
+    default_transition_length: 0s
+    gamma_correct: 0
+    on_state:
+      - lambda: |-
+          auto v = id(led_ring_light).remote_values;
+          id(led_user_color_r) = v.get_red() * 255.0f;
+          id(led_user_color_g) = v.get_green() * 255.0f;
+          id(led_user_color_b) = v.get_blue() * 255.0f;
+          id(led_user_color_valid) = true;
+          if (v.is_on()) {
+            id(led_user_brightness) = v.get_brightness();
+          }
+      - script.execute: control_leds
+
+select:
+  - platform: template
+    name: "LED Ring Color Preset"
+    id: user_led_color_preset
+    icon: "mdi:palette"
+    entity_category: config
+    optimistic: true
+    restore_value: true
+    initial_option: "Custom"
+    options:
+      - "Purple"
+      - "Blue"
+      - "Green"
+      - "Yellow"
+      - "Cyan"
+      - "White"
+      - "Orange"
+      - "Pink"
+      - "Custom"
+    on_value:
+      - lambda: |-
+          float r, g, b;
+          if (x == "Purple") {
+            r = 255.0f; g = 0.0f; b = 255.0f;
+          } else if (x == "Blue") {
+            r = 0.0f; g = 0.0f; b = 255.0f;
+          } else if (x == "Green") {
+            r = 0.0f; g = 255.0f; b = 0.0f;
+          } else if (x == "Yellow") {
+            r = 255.0f; g = 255.0f; b = 0.0f;
+          } else if (x == "Cyan") {
+            r = 0.0f; g = 255.0f; b = 255.0f;
+          } else if (x == "White") {
+            r = 255.0f; g = 255.0f; b = 255.0f;
+          } else if (x == "Orange") {
+            r = 255.0f; g = 128.0f; b = 0.0f;
+          } else if (x == "Pink") {
+            r = 255.0f; g = 50.0f; b = 200.0f;
+          } else {
+            return;
+          }
+          auto call = id(led_ring_light).make_call();
+          call.set_rgb(r / 255.0f, g / 255.0f, b / 255.0f);
+          call.perform();
+
+api:
+  actions:
+    - action: set_led_color
+      variables:
+        red: float
+        green: float
+        blue: float
+      then:
+        - lambda: |-
+            float r = std::min(255.0f, std::max(0.0f, red));
+            float g = std::min(255.0f, std::max(0.0f, green));
+            float b = std::min(255.0f, std::max(0.0f, blue));
+            auto call = id(led_ring_light).make_call();
+            call.set_rgb(r / 255.0f, g / 255.0f, b / 255.0f);
+            call.perform();
+        - select.set:
+            id: user_led_color_preset
+            option: "Custom"
 
 script:
-  # Sets the whole ring to one color (0xRRGGBB), scaled by led_brightness.
   - id: led_show
     parameters:
       color: int
     then:
       - lambda: |-
           uint32_t c = (uint32_t) color;
-          float b = ${led_brightness};
+          float b = id(led_user_brightness);
           uint8_t r = (uint8_t) (((c >> 16) & 0xFF) * b);
           uint8_t g = (uint8_t) (((c >> 8) & 0xFF) * b);
           uint8_t bl = (uint8_t) ((c & 0xFF) * b);
@@ -53,17 +163,14 @@ script:
           for (int i = 0; i < 12; i++) colors[i] = pixel;
           id(respeaker).set_led_ring(colors);
 
-  # LED dispatcher: called on every state change (bridge phase messages, mute
-  # switch, WiFi connect/disconnect, boot).
   - id: control_leds
     mode: single
     then:
       - lambda: |-
-          float b = ${led_brightness};
+          float b = id(led_user_brightness);
           uint32_t colors[12] = {0};
 
           if (id(mic_mute_switch).state && !id(respeaker).is_failed()) {
-            // Muted: red on the configured ring positions only.
             constexpr int MUTE_LEDS[] = {${mic_mute_leds}};
             uint32_t c = ${led_color_error};
             uint8_t r = (uint8_t) (((c >> 16) & 0xFF) * b);
@@ -76,7 +183,7 @@ script:
           }
 
           uint32_t c = ${led_color_idle};
-          if (id(respeaker).is_failed() || !id(wifi_id).is_connected()) {
+          if (id(respeaker).is_failed() || !id(wifi_id).is_connected() || !id(api_id).is_connected()) {
             c = ${led_color_error};
           } else {
             int phase = id(voice_assistant_phase);
@@ -90,6 +197,15 @@ script:
             } else if (phase == ${voice_assist_error_phase_id} ||
                        phase == ${voice_assist_not_ready_phase_id}) {
               c = ${led_color_error};
+            } else if (phase == ${voice_assist_idle_phase_id}) {
+              if (!id(led_ring_light).current_values.is_on()) {
+                c = ${led_color_off};
+              } else if (id(led_user_color_valid)) {
+                uint8_t r = (uint8_t) id(led_user_color_r);
+                uint8_t g = (uint8_t) id(led_user_color_g);
+                uint8_t bl = (uint8_t) id(led_user_color_b);
+                c = ((uint32_t) r << 16) | ((uint32_t) g << 8) | (uint32_t) bl;
+              }
             }
           }
           uint8_t r = (uint8_t) (((c >> 16) & 0xFF) * b);
@@ -99,7 +215,6 @@ script:
           for (int i = 0; i < 12; i++) colors[i] = pixel;
           id(respeaker).set_led_ring(colors);
 
-# Error state blinks; every other state is static.
 interval:
   - interval: 500ms
     then:

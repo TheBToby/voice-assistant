@@ -12,8 +12,11 @@ Ein Echtzeit-Voice-Assistant aus zwei Komponenten:
 2. **Satelliten-Firmware** (ESPHome): reSpeaker XVF3800 + XIAO ESP32-S3, mit
    On-Device-Wake-Word (microWakeWord) und WebSocket-Verbindung zur Bridge.
    Gebaut und per OTA übertragen über den ESPHome Device Builder in Home
-   Assistant. **Keine Laufzeit-Kommunikation mit Home Assistant** (kein `api:`,
-   keine HA-Aktionen, keine HA-Events).
+   Assistant. Die verschlüsselte native ESPHome-API stellt das HA-Device mit
+   Sensoren, Parametern, Diagnose, Media-Playern und LED-Steuerung bereit.
+   Sie wird **nicht** für eine HA-Voice-Assistant-Pipeline, HA-STT/TTS oder
+   Voice-Audio-Streaming verwendet; die Conversation läuft ausschließlich über
+   `va_bridge` und die Docker-Bridge.
 
 ```
 Satellit (ESP32-S3)              Bridge-Server (Docker)                  Mistral
@@ -33,6 +36,7 @@ Satellit (ESP32-S3)              Bridge-Server (Docker)                  Mistral
 - [Schritt 1: Mistral Voice Agent einrichten](#schritt-1-mistral-voice-agent-einrichten)
 - [Schritt 2: Bridge-Server starten](#schritt-2-bridge-server-starten)
 - [Schritt 3: Firmware bauen und flashen](#schritt-3-firmware-bauen-und-flashen)
+- [Home Assistant: Device und Abnahme](#home-assistant-device-und-abnahme)
 - [Konfiguration: Env-Variablen](#konfiguration-env-variablen)
 - [Netzwerk / Firewall zwischen den Zonen](#netzwerk--firewall-zwischen-den-zonen)
 - [Testen](#testen)
@@ -43,7 +47,7 @@ Satellit (ESP32-S3)              Bridge-Server (Docker)                  Mistral
 ## Schnellstart
 
 ```bash
-# 1. Repo klonen, Secrets setzen (nie committen!)
+# 1. Repo klonen, Bridge-Secrets setzen (nie committen!)
 cp .env.example .env        # MISTRAL_API_KEY + MISTRAL_AGENT_ID eintragen
 
 # 2. Bridge starten
@@ -51,8 +55,14 @@ docker compose up -d
 curl http://localhost:8000/health
 # -> {"status": "ok", ..., "agent_reachable": true}
 
-# 3. Firmware: firmware/xvf3800-bridge.yaml im HA ESPHome Device Builder
-#    anlegen (Details unten), substitutions anpassen, kompilieren, OTA flashen.
+# 3. Firmware-Secrets lokal anlegen (nicht committen):
+cp firmware/secrets.yaml.example firmware/secrets.yaml
+# WiFi, OTA, bridge_token, api_key und sendspin_pairing_code eintragen.
+# api_key: openssl rand -base64 32
+
+# 4. Firmware: firmware/xvf3800-bridge.yaml im HA ESPHome Device Builder
+#    anlegen (Details unten), Substitutionen anpassen, im Builder kompilieren
+#    und zunächst per USB, danach per OTA flashen.
 ```
 
 ## Schritt 1: Mistral Voice Agent einrichten
@@ -139,39 +149,101 @@ Niemals echte Werte in `.env.example` oder ins Repo committen.
 
 ## Schritt 3: Firmware bauen und flashen
 
-Die Firmware wird ausschließlich über den **ESPHome Device Builder in Home
-Assistant** gebaut (kein `esphome`-CLI-Workflow nötig).
+Die Firmware wird ausschließlich im **HA ESPHome Device Builder** kompiliert;
+es ist kein lokaler ESPHome-CLI-Build erforderlich. Die Packages und die
+externe `va_bridge`-Komponente lädt der Builder zur Compile-Zeit von GitHub.
 
-1. **Repo pushen**: Pushe dieses Repository nach GitHub. Trage in
-   `firmware/xvf3800-bridge.yaml` bei `voice_assistant_repo` die URL deines
-   Forks ein (die Packages und die `va_bridge`-Komponente werden zur
-   Compile-Zeit von dort geladen).
+1. **Quellstand veröffentlichen**: Pushe den gewünschten Stand nach GitHub.
+   Trage in `firmware/xvf3800-bridge.yaml` bei `voice_assistant_repo` die URL
+   deines Repositories ein. Für diesen Änderungsstand ist
+   `voice_assistant_ref: vibe/voice-agents-sdk-b8921c` geeignet; nach einem
+   Merge kann `main` verwendet werden. Die Quelle für `va_bridge` bleibt
+   ausdrücklich `path: firmware/components`.
 2. **Device anlegen**: Im HA ESPHome Device Builder ein neues Device anlegen
-   und den Inhalt von `firmware/xvf3800-bridge.yaml` einfügen.
-3. **Secrets**: `firmware/secrets.yaml.example` als Vorlage für `secrets.yaml`
-   neben der Device-YAML verwenden (WiFi, OTA-Passwort, optional Bridge-Token).
-4. **Substitutions anpassen** (alles Praxisrelevante steht am Dateianfang):
+   und den kompletten Inhalt von `firmware/xvf3800-bridge.yaml` einfügen.
+   Voraussetzung ist **ESPHome 2026.11 oder neuer**.
+3. **Secrets lokal anlegen**: `firmware/secrets.yaml.example` als Vorlage für
+   `secrets.yaml` neben der Device-YAML im Builder verwenden. Die Datei ist
+   durch `.gitignore` ausgeschlossen und darf niemals committed werden.
+
+   ```bash
+   # Native API: 32 Zufallsbytes, base64-kodiert
+   openssl rand -base64 32
+
+   # Sendspin: genau acht Dezimalziffern, in secrets.yaml unbedingt quoten
+   python3 -c 'import secrets; print(f"{secrets.randbelow(90000000) + 10000000:08d}")'
+   ```
+
+   Eintragen sind `wifi_ssid`, `wifi_password`, `ota_password`,
+   `bridge_token` (leer, wenn die Bridge keinen Token verlangt), `api_key`
+   und `sendspin_pairing_code`. `api_key` ist nur der ESPHome-API-Schlüssel
+   und nicht mit `MISTRAL_API_KEY` zu verwechseln. Die Sendspin-Konfiguration
+   hat `unpaired_access: false`; der Code wird für die Kopplung eines
+   Sendspin-Servers benötigt. Es ist keine Sendspin-Mikrofonquelle konfiguriert.
+4. **Substitutions anpassen**:
 
    | Substitution | Bedeutung | Default |
    |---|---|---|
+   | `voice_assistant_repo` / `voice_assistant_ref` | Git-Quelle der lokalen Packages und Komponente | siehe Datei |
    | `bridge_url` | WebSocket-Endpunkt der Bridge | `ws://192.168.1.10:8000/api/ws` |
    | `bridge_token` | Shared Token (wie `SATELLITE_AUTH_TOKEN`) | leer |
-   | `wake_word_model` / `wake_word_id` | Wake-Word-Modell (Austausch ohne Package-Änderung) | Okay Nabu |
+   | `api_port` | Native ESPHome-API, separat von der Bridge | `6053` |
+   | `wake_word_model` / `wake_word_id` | Wake-Word-Modell und zugehörige ID | Okay Nabu / `okay_nabu` |
    | `mic_gain_factor` | Mikrofon-Gain (Wake-Word-Kanal) | `1` |
    | `tts_sample_rate` | Downlink-Rate (wie `SATELLITE_DOWNLINK_SAMPLE_RATE`) | `24000` |
    | `barge_in` | Full-Duplex-Barge-in (AEC erforderlich) | `true` |
    | `follow_up_timeout_ms` | Follow-up-Fenster pro Session | `8000` |
-   | `led_*` / `mic_mute_leds` | LED-Farben, Helligkeit, Mute-Positionen | siehe Datei |
+   | `led_*` / `mic_mute_leds` | LED-Farben, Standardhelligkeit, Mute-Positionen | siehe Datei |
    | `name` / `friendly_name` | Gerätename | `xvf3800-voice` |
 
-5. **Kompilieren & OTA**: Im Builder „Install“ → „Wirelessly“ (OTA). Beim ersten
-   Flash per USB, danach OTA. Voraussetzung: **ESPHome 2026.12+** (das Core-
-   Package setzt `min_version: 2026.12.0`).
+   Die Wake-Word-Sensitivität ist nach dem Flash als HA-Select editierbar.
+   Die übernommenen Cutoff-Werte (`217`, `176`, `143`) stammen aus dem
+   Okay-Nabu-Original; bei einem anderen Modell müssen sie modellabhängig
+   geprüft werden.
+5. **Kompilieren und Erstflash**: Im Builder zuerst „Validate“ und danach
+   „Install“/„Compile“ ausführen. Für die Erstinstallation das XIAO ESP32-S3
+   per USB mit dem Rechner verbinden und im Builder „Plug into this computer“
+   verwenden; alternativ die erzeugte Binärdatei über ESPHome Web flashen.
+   Erst danach „Install“ → „Wirelessly“ für OTA nutzen. Der Compile und der
+   Hardwaretest sind bewusst **nicht** durch die statischen Repository-Prüfungen
+   ersetzt.
 
 Hardware-Hinweise (aus dem Basis-Repo übernommen): Der XVF3800 ist I2S-Clock-
 Master, der ESP32 läuft als I2S-Secondary (Slave); die XVF3800-Firmware-Version
 wird beim Boot gelesen und ESPHome wartet darauf (on_boot-Logik in
 `hardware.yaml`).
+
+## Home Assistant: Device und Abnahme
+
+1. Unter **Einstellungen → Geräte & Dienste → ESPHome** muss der Satellit online
+   erscheinen. Falls die Discovery nicht automatisch erfolgt, die Integration
+   manuell mit der Satelliten-IP und Port `6053` hinzufügen und denselben
+   `api_key` aus `secrets.yaml` eingeben. Die native API ist verschlüsselt.
+2. Erwartete sichtbare Entitäten sind insbesondere **Microphone Mute**,
+   **Firmware Version**, **DSP Status**, **ASR output gain**, **AGC max gain
+   (comms)**, **DSP route**, **Mute sound**, **Wake sound**, **WiFi signal**,
+   **Mistral Bridge connected**, **Mistral Bridge phase**, **Stop Mistral
+   conversation**, **Beam lock**, **Wake word sensitivity**, **Media Player**,
+   **Sendspin Group Media Player**, **LED Ring** und **LED Ring Color Preset**.
+   Die Hardware-Entitäten stammen aus `packages/hardware.yaml`; die
+   Bridge-Entitäten aus `firmware/packages/bridge.yaml`.
+3. Es darf **kein** HA-Voice-Assistant-/Assist-Pipeline-Eintrag und keine
+   `voice_assistant:`-Komponente am Satelliten geben. Die globale Variable
+   `voice_assistant_phase` dient ausschließlich der lokalen LED-Anzeige.
+4. Wake Word sagen: Im ESPHome-Log müssen `starting session` und danach
+   `websocket connected` erscheinen. Die Bridge öffnet erst jetzt die
+   WebSocket-Verbindung; vor der Erkennung findet kein Audio-Streaming statt.
+5. Eine Frage stellen: Die Mistral-Antwort muss hörbar sein. Die LED-Phasen
+   Listening/Thinking/Speaking und anschließend Idle müssen zur Bridge passen;
+   **Stop Mistral conversation** beendet die Session über `va_bridge.stop`.
+6. Media und LEDs getrennt testen: Eine Announcement-/Media-Wiedergabe und
+   Sendspin-Pairing (mDNS + TCP `8928`, Pairing-Code) funktionieren ohne
+   Voice-Pipeline. LED-Farbe, Helligkeit und Farbpresets verändern den Ring;
+   Bridge-Phasen und Mute haben weiterhin Vorrang.
+7. Timers/Alarm/Snooze sind absichtlich **nicht** enthalten: Die
+   Original-Packages verlangen `voice_assistant`-Trigger, HA-Voice-Events und
+   `timer_ringing`-Abhängigkeiten. Eine vollständig voice-freie Umsetzung ist
+   nicht vorhanden; es wurden keine Platzhalter-Stubs eingebaut.
 
 ## Konfiguration: Env-Variablen
 
@@ -196,34 +268,36 @@ Studio-Agenten.
 | `FOLLOW_UP_TIMEOUT_MS` | nein | `8000` | Follow-up-Fenster (pro Session vom Satellit überschreibbar) |
 | `MAX_SESSION_DURATION_MS` | nein | `120000` | Hartes Session-Budget |
 | `BARGE_IN` | nein | `true` | `true` = `turn.allow_interruptions` des Agenten erben; `false` = pro Session abschalten |
-| `LOG_LEVEL` | nein | `INFO` | `DEBUG`/`INFO`/`WARNING`/`ERROR` |
+| `LOG_LEVEL` | nein | `INFO` | `DEBUG`/`INFO`/`WARNING`/`ERROR`/`CRITICAL` — Groß-/Kleinschreibung egal |
 | `TURN_PORT` / `TURN_REALM` / `TURN_USER` / `TURN_PASSWORD` | nein | siehe `.env.example` | coturn (nur WebRTC-Roadmap, Profil `turn`) |
 
 ## Netzwerk / Firewall zwischen den Zonen
 
-Aktuell (WebSocket-Transport zum Satelliten):
+Der WebSocket-Transport zur Bridge und die native HA-API sind getrennte
+Regeln. Die native API lauscht auf dem Satelliten; Home Assistant verbindet
+sich normalerweise dorthin. Return Traffic ist bei stateful Firewalls jeweils
+automatisch erlaubt.
 
-| Richtung | Protokoll | Port | Zweck |
+| Regel | Richtung | Protokoll / Port | Zweck |
 |---|---|---|---|
-| Satellit → Bridge | TCP | `8000` (oder `BRIDGE_PORT`) | WebSocket `/api/ws` (Signaling + Audio, bidirektional) |
-| Bridge → Internet | TCP 443 + UDP | `api.mistral.ai` / LiveKit | Mistral-API (HTTPS) + Voice-Agents-Media (LiveKit/WebRTC, UDP/TCP 443) |
-| Admin → Bridge | TCP | `8000` | `/health`, Logs |
+| **Bridge** | Satellit → Docker-Host | TCP `8000` (oder `BRIDGE_PORT`) | WebSocket `/api/ws`, PCM16-Audio bidirektional; kein UDP/TURN |
+| **HA-API** | HA ↔ Satellit (meist HA → Satellit) | TCP `6053` (oder `api_port`) | Verschlüsselte native ESPHome-API für Device, Sensoren, Parameter, Diagnose, Media und LEDs; keine Voice-Pipeline |
+| **Build** | Builder → GitHub/ESPHome-Quellen | TCP `443` | Packages, externe Komponenten, Modelle und Sounds beim Kompilieren laden |
+| **OTA** | Admin/Builder → Satellit | TCP `3232` (ESPHome-OTA-Default) | Drahtloses Flashen nach der Erstinstallation per USB |
+| **Sendspin (optional)** | Satellit ↔ Sendspin-Server | TCP `8928`; mDNS UDP `5353` | Nicht-Voice-Media und Pairing; keine Mikrofonquelle konfiguriert |
+| **Mistral** | Bridge → Internet | TCP `443` plus LiveKit-UDP/TCP | Mistral-API und Voice-Agents-Media |
+| **Admin** | Admin → Bridge | TCP `8000` | `/health` und Bridge-Administration |
 
-Regeln zwischen den Zonen: **Satelliten-Zone → Bridge-Zone, TCP 8000**
-erlauben (established/return traffic automatisch). Kein UDP nötig zwischen
-den Zonen. Die Bridge selbst braucht ausgehenden Zugriff auf die Mistral-
-API und die LiveKit-Media-Infrastruktur (UDP; fällt auf TCP/TLS zurück).
+Für die Voice-Strecke zwischen Satellit und Bridge ist nur **TCP `8000`**
+freizugeben. **TCP `6053` ist eine separate HA-Regel** und darf nicht mit dem
+Bridge-Port vermischt werden. Build-, OTA-, HA-API- und Sendspin-Regeln sind
+ebenfalls getrennt zu pflegen. mDNS/DNS-Discovery für HA und Sendspin ist
+optional, sofern IP-Adressen statisch eingetragen werden.
 
-**TURN-Fallback (Roadmap)**: Sobald der Satellit WebRTC spricht (siehe Roadmap),
-wird der Media-Path zwischen den Zonen UDP. Dann zusätzlich freigegeben:
-
-| Richtung | Protokoll | Port | Zweck |
-|---|---|---|---|
-| Satellit ↔ Bridge | UDP | `50000–50100` (aiortc-Port-Range, konfigurierbar) | WebRTC-Media direkt |
-| Satellit ↔ coturn | UDP/TCP | `3478` (+ Relay-Range `49160–49200/udp`) | TURN-Fallback, wenn direktes UDP blockiert ist |
-
-coturn aktivieren: `docker compose --profile turn up -d` (Credentials via
-`TURN_*`-Env-Vars aus dem Secret Manager).
+**TURN-Fallback (Roadmap)**: Der aktuelle Transport ist WebSocket; aiortc und
+TURN sind nicht aktiv. Erst eine später beauftragte WebRTC-Umstellung würde
+zusätzliche UDP-/TURN-Regeln erfordern. coturn ist deshalb nicht Teil der
+aktuellen Satellitenstrecke.
 
 **Reverse-Proxy/TLS (Option)**: Ein kommentiertes Caddy-Beispiel liegt in der
 `docker-compose.yaml`. Hinter TLS-Proxy nutzt der Satellit `wss://...`.
@@ -253,10 +327,17 @@ Lautsprecher nutzt.
 
 ```bash
 cd server
-python3 -m venv .venv && .venv/bin/pip install -r requirements.txt -r requirements-dev.txt
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt -r requirements-dev.txt
 .venv/bin/python -m pytest -q                    # Pipeline-Tests (Fakes)
 .venv/bin/python -u tests/smoke_inprocess.py     # Health, Auth, WS-Guard, Fehlerpfade
 ```
+
+**Firmware statisch prüfen**: YAML-Syntax, Package-Reihenfolge, eindeutige IDs,
+vorhandene referenzierte Hardware-IDs und das Fehlen verbotener
+Voice-/Timer-Aktionen werden gesondert geprüft. Das ist kein Firmware-Compile.
+Im HA Builder anschließend „Validate“ und „Install“ ausführen; der Compile und
+der Hardwaretest bleiben offene Abnahmeschritte.
 
 **End-to-End am Device**:
 
@@ -283,8 +364,9 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt -r requiremen
 ## Satellit↔Bridge-Protokoll
 
 Eine WebSocket-Verbindung pro Gespräch (pro Wake-Word-Event), Endpunkt
-`/api/ws` (optional `?token=...`). Das Protokoll ist unverändert zur
-Vorversion — die Firmware muss nicht angepasst werden.
+`/api/ws` (optional `?token=...`). Das Transportprotokoll bleibt unverändert;
+die Firmware-Packages wurden lediglich um die native HA-API und nicht-Voice-
+Entitäten ergänzt.
 
 | Richtung | Typ | Inhalt |
 |---|---|---|
@@ -319,15 +401,12 @@ durch:
   bleibt gleich, nur die PCM-Quelle/Senke ändert sich).
 - coturn ist als optionales Compose-Profil (`turn`) vorbereitet.
 
-**Hintergrund, warum WebRTC nicht von Anfang an**: ESPHome hat keine
-WebRTC-Komponente (offiziell oder im Basis-Repo — das Basis-Repo streamt selbst
-raw PCM über WebSocket via `va_pipecat`). WebRTC auf dem ESP32 existiert nur als
-ESP-IDF-SDKs (`pipecat-esp32`, `espressif/esp_peer`/`libpeer` mit mbedTLS/
-SHA-256-Fingerprints), die nicht über den HA ESPHome Builder mit YAML-Packages
-baubar sind. Der WebRTC-Ausbau erfordert eine eigene C++-ESPHome-External-
-Component (SDP-Signaling via `POST /api/offer`, ICE, DTLS-SRTP, Opus) — ein
-eigenständiges Embedded-Projekt, das hardwareseitig getestet werden muss.
-Die Server-Seite (aiortc) kann unabhängig davon schon gebaut werden.
+**Hintergrund, warum WebRTC nicht von Anfang an**: Die vorhandene Firmware
+verwendet `va_bridge` mit raw PCM über WebSocket. Ein WebRTC-Transport wäre
+eine eigene C++-ESPHome-External-Component (SDP-Signaling, ICE, DTLS-SRTP und
+Opus) und müsste hardwareseitig getestet werden. Er ist weder im Server noch
+in der Firmware aktiv; die Server-Seite könnte unabhängig davon später
+erweitert werden.
 
 ## Bewusste Abweichungen und Grenzen
 
@@ -341,32 +420,35 @@ Die Server-Seite (aiortc) kann unabhängig davon schon gebaut werden.
   20-ms-Blöcke (inkl. Rauschboden); die Bridge reicht nur Blöcke während der
   Sprech-Phase weiter und verwirft nach Barge-in — sonst würde Dauer-Stille
   gestreamt.
-- **Basis-Packages teilweise ersetzt statt nur `!remove`**: Die Core-Packages
-  `voice-assistant.yaml`, `media-player.yaml`, `timers-alarm.yaml` und das
-  `leds.yaml` des Basis-Repos sind tief mit Home Assistant verwoben
-  (`homeassistant.event`-Actions, `api:`-Actions, Sendspin, Timer, Verweise auf
-  `api_id`/`timer_ringing`/`external_media_player`). Eine Entfernung einzelner
-  Skripte per `!remove` ist in ESPHome nicht möglich (nur ganze Keys), daher
-  bindet die Device-YAML nur die HA-freien Bausteine ein (`hardware.yaml`,
-  `core/base.yaml` mit `api: !remove`) und bringt eigenen, kompakten Ersatz
-  mit (`bridge-base.yaml`, `leds-bridge.yaml`, `bridge.yaml`, `bridge-wake.yaml`).
-  Die **Struktur** des Basis-Repos bleibt erhalten: Wake-Word-Handler in eigener
-  Datei, die nach dem Haupt-Package eingebunden wird (`bridge-wake.yaml` nach
-  `bridge.yaml` — die `pipecat.yaml`/`pipecat-wake.yaml`-Reihenfolgeregel).
+- **Nur selektive Original-Bausteine**: `packages/base.yaml`,
+  `voice-assistant.yaml`, `pipecat*.yaml`, das Core-`media-player.yaml`,
+  `timers-alarm.yaml` und das originale `leds.yaml` werden nicht importiert.
+  Die Device-YAML lädt `hardware.yaml` und `core/base.yaml`; die native API
+  bleibt aktiviert und wird in der Geräte-YAML mit `!secret api_key`
+  verschlüsselt. `bridge-base.yaml` enthält API-Bereitschaft, Sounds und die
+  voice-frei umgebaute Media-/Sendspin-Konfiguration. `leds-bridge.yaml`
+  besitzt die einzige `control_leds`-Implementierung sowie LED Ring und
+  Farbpresets. `bridge.yaml` und `bridge-wake.yaml` koppeln Wake Word, Beam
+  Lock, Ducking und LED-Phasen ausschließlich an `va_bridge`.
+- **Timers/Alarm/Snooze ausgelassen**: Die Originalimplementierung hängt an
+  HA-Voice-Triggern, Voice-Events und `timer_ringing`. Sie wurde nicht
+  unvollständig umgebaut und nicht durch Stubs ersetzt.
 - **Downlink Kette**: `pipecat_resampling_speaker` aus `hardware.yaml` wird
   wiederverwendet (Id-Behaltung, keine Hardware-Änderung).
 - **STT-Spracherkennung**: Steht im Agenten auf Auto-Detect, kann bei
   synthetischer Test-Sprache die Sprache falsch raten (im E2E-Test Deutsch →
   Russisch/Englisch transkribiert). Für Deutsch im Studio-Agenten
   `stt.language: "de"` setzen.
-- **Getestet**: Server-Pipeline (11 Tests + In-Process-Smoke-Test), echter
-  End-to-End-Lauf der Bridge gegen den echten Studio-Agenten (Session-Init,
-  Connect, Sprach-Uplink → Transkript → Agenten-Antwort als Downlink-Audio,
-  Phasen-Folge listening/thinking/speaking/listening, `turn_end_to_first_
-  audio_ms` ≈ 0,5 s, sauberes Session-Ende). **Nicht getestet**:
-  `docker compose up` (kein Docker-Daemon in der Build-Umgebung), OTA-Flash
-  und Audio auf echter Hardware, Barge-in mit echten Sprechern. Diese
-  Schritte bitte auf deiner Seite verifizieren.
+- **Getestet**: Server-Pipeline (22 Tests + In-Process-Smoke-Test), die
+  ESPHome-2026.11-`config`-Validierung und `compile --only-generate` der
+  zusammengeführten Firmware (beides ohne Compiler/Firmware-Build). Zuvor wurde
+  die Bridge außerdem gegen einen echten Studio-Agenten
+  getestet (Session-Init, Connect, Sprach-Uplink → Transkript → Agenten-Antwort
+  als Downlink-Audio, Phasen-Folge listening/thinking/speaking/listening und
+  sauberes Session-Ende). **Nicht getestet**: Firmware-Compile im HA Builder,
+  OTA-/USB-Flash, HA-Entity-Darstellung, Sendspin-Pairing und Audio/LEDs auf
+  echter Hardware sowie Barge-in mit echten Sprechern. Diese Schritte bitte
+  anhand der obigen Abnahmeliste auf deiner Seite verifizieren.
 
 ## Projektstruktur
 
@@ -389,9 +471,9 @@ Die Server-Seite (aiortc) kann unabhängig davon schon gebaut werden.
     ├── xvf3800-bridge.yaml      # Geräte-YAML (die eine Datei im HA Builder)
     ├── secrets.yaml.example
     ├── packages/
-    │   ├── bridge-base.yaml     # externe Komponenten, api:!remove, Sounds
-    │   ├── leds-bridge.yaml     # LED-Zustandsmaschine (Substitutionen)
-    │   ├── bridge.yaml          # va_bridge-Config + Wake-Word-Engine
+    │   ├── bridge-base.yaml     # externe Komponenten, API-Bereitschaft, Media
+    │   ├── leds-bridge.yaml     # einzige LED-Zustandsmaschine + Light/Presets
+    │   ├── bridge.yaml          # va_bridge, Diagnose, Sensitivität, Beam Lock
     │   └── bridge-wake.yaml     # Wake-Word-Handler (nach bridge.yaml!)
     └── components/va_bridge/    # C++-External-Component (WebSocket-Link)
 ```
@@ -399,4 +481,19 @@ Die Server-Seite (aiortc) kann unabhängig davon schon gebaut werden.
 Doku-Quellen: [Voice Agents](https://docs.mistral.ai/studio/audio/voice-agents),
 [Sessions](https://docs.mistral.ai/studio/audio/voice-agents/sessions),
 [Custom Audio Interfaces](https://docs.mistral.ai/studio/audio/voice-agents/custom-audio),
-[Agent-Konfiguration](https://docs.mistral.ai/studio/audio/voice-agents/configuration).
+[Agent-Konfiguration](https://docs.mistral.ai/studio/audio/voice-agents/configuration),
+[ESPHome native API](https://esphome.io/components/api/),
+[microWakeWord](https://esphome.io/components/micro_wake_word/),
+[Sendspin](https://esphome.io/components/sendspin/) und
+[Speaker Source Media Player](https://esphome.io/components/media_player/speaker_source/).
+
+Firmware-Abgleich (jeweils Stand `2026.11.0`): [TheBToby/Respeaker-XVF3800-Pipecat](https://github.com/TheBToby/Respeaker-XVF3800-Pipecat)
+(`packages/hardware.yaml`, `voice-assistant.yaml`, `leds.yaml`),
+[formatBCE/Respeaker-Lite-ESPHome-integration](https://github.com/formatBCE/Respeaker-Lite-ESPHome-integration)
+(`packages/core/base.yaml`, `voice-assistant.yaml`, `media-player.yaml`,
+`timers-alarm.yaml`) und
+[formatBCE/Respeaker-XVF3800-ESPHome-integration](https://github.com/formatBCE/Respeaker-XVF3800-ESPHome-integration)
+(`packages/base.yaml`, `hardware.yaml`, `voice-assistant.yaml`, `leds.yaml`).
+Übernommen wurden nur die oben beschriebenen nicht-Voice-Anteile; die
+Originaldateien dienen als ID- und Abhängigkeitsreferenz, nicht als
+ungepüfter Komplett-Import.

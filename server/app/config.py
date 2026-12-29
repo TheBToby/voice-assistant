@@ -11,6 +11,7 @@ voice/version per session).
 
 from functools import lru_cache
 
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -53,7 +54,23 @@ class Settings(BaseSettings):
     barge_in: bool = True
 
     # --- Logging -------------------------------------------------------------
+    # Python logging level. Case-insensitive; the Dockerfile normalizes the
+    # value to lowercase for the uvicorn CLI (which only accepts lowercase).
     log_level: str = "INFO"
+
+    @field_validator("log_level")
+    @classmethod
+    def _normalize_log_level(cls, value: str) -> str:
+        level = value.strip().upper()
+        if not level:
+            return "INFO"
+        allowed = {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}
+        if level not in allowed:
+            raise ValueError(
+                "LOG_LEVEL must be one of "
+                f"{sorted(allowed)} (case-insensitive), got {value!r}"
+            )
+        return level
 
     @property
     def agent_version(self) -> int | None:

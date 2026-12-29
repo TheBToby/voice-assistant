@@ -1,20 +1,13 @@
 # =============================================================================
 # Bridge base package — standalone glue for the XVF3800 voice satellite.
 #
-# The satellite runs WITHOUT Home Assistant at runtime: no `api:` section, no
-# HA actions, no HA events. This package
-#   - declares the external components (XVF3800 DSP, AIC3104 codec, decimator
-#     and our va_bridge component),
-#   - removes the `api:` block that the satellite core (core/base.yaml) brings
-#     along (!remove instead of deleting the core package),
-#   - provides the small pieces the hardware package expects: notification
-#     sounds, the mute/wake sound switches and the `play_sound` script.
-#
-# Included after the core base package and the hardware package.
+# The native Home Assistant API is used only for device entities and controls.
+# Conversation audio remains on va_bridge. This package declares the external
+# components, API readiness handlers, notification sounds, media sources and
+# the mute/wake sound switches.
 # =============================================================================
 
 external_components:
-  # XVF3800 DSP + AIC3104 codec drivers.
   - source:
       type: git
       url: https://github.com/formatBCE/Respeaker-XVF3800-ESPHome-integration
@@ -23,7 +16,6 @@ external_components:
       - respeaker_xvf3800
       - aic3104
     refresh: 0s
-  # The decimator microphone (16 kHz downsample of the 48 kHz I2S input).
   - source:
       type: git
       url: https://github.com/formatBCE/Respeaker-Lite-ESPHome-integration
@@ -31,20 +23,32 @@ external_components:
     components:
       - decimator
     refresh: 0s
-  # Our bridge component (WebSocket satellite link). Points at this repository.
   - source:
       type: git
       url: ${voice_assistant_repo}
       ref: ${voice_assistant_ref}
+      path: firmware/components
     components:
       - va_bridge
     refresh: 0s
 
-# The satellite core brings an `api:` block (Home Assistant native API).
-# The bridge satellite must not talk to Home Assistant at runtime.
-api: !remove
+api:
+  on_client_connected:
+    - lambda: |-
+        id(init_in_progress) = false;
+    - script.execute: apply_wake_word_sensitivity
+    - micro_wake_word.start:
+    - lambda: |-
+        id(voice_assistant_phase) = ${voice_assist_idle_phase_id};
+    - script.execute: control_leds
+  on_client_disconnected:
+    - lambda: |-
+        id(init_in_progress) = true;
+        id(voice_assistant_phase) = ${voice_assist_not_ready_phase_id};
+        id(respeaker).unlock_beam();
+    - micro_wake_word.stop:
+    - script.execute: control_leds
 
-# --- Notification sounds (CC BY 4.0, from the Respeaker core repo) ----------
 audio_file:
   - id: wake_word_triggered_sound
     file: https://raw.githubusercontent.com/formatBCE/Respeaker-ESPHome-integration/${satellite_core_ref}/sounds/wake_word_triggered.opus
@@ -59,13 +63,30 @@ audio_file:
   - id: factory_reset_confirmed_sound
     file: https://raw.githubusercontent.com/formatBCE/Respeaker-ESPHome-integration/${satellite_core_ref}/sounds/factory_reset_confirmed.opus
 
-# Minimal local media player for the notification sounds (announcements only;
-# no music sources, no Sendspin, no Home Assistant involvement).
+sendspin:
+  id: sendspin_hub
+  task_stack_in_psram: false
+  static_pairing_code: ${sendspin_pairing_code}
+  unpaired_access: false
+
 media_source:
   - platform: audio_file
     id: audio_file_announcement_source
+  - platform: audio_http
+    id: http_announcement_source
+    buffer_size: 250000
+  - platform: audio_http
+    id: http_media_source
+    buffer_size: 500000
+  - platform: sendspin
+    id: sendspin_media_source
+    codecs: [FLAC, PCM]
 
 media_player:
+  - platform: sendspin
+    id: sendspin_group_media_player
+    name: "Sendspin Group Media Player"
+    internal: false
   - platform: speaker_source
     id: external_media_player
     name: "Media Player"
@@ -76,6 +97,35 @@ media_player:
       speaker: announcement_resampling_speaker
       sources:
         - audio_file_announcement_source
+        - http_announcement_source
+    media_pipeline:
+      format: FLAC
+      num_channels: 2
+      sample_rate: 48000
+      speaker: media_resampling_speaker
+      sources:
+        - http_media_source
+        - sendspin_media_source
+    volume_increment: 0.05
+    volume_min: 0.0
+    volume_max: 1.0
+    on_announcement:
+      - mixer_speaker.apply_ducking:
+          id: media_mixing_input
+          decibel_reduction: 20
+          duration: 0.0s
+    on_state:
+      - if:
+          condition:
+            and:
+              - not:
+                  media_player.is_announcing: external_media_player
+              - lambda: return !id(bridge_va).is_streaming();
+          then:
+            - mixer_speaker.apply_ducking:
+                id: media_mixing_input
+                decibel_reduction: 0
+                duration: 1.0s
 
 switch:
   - platform: template
@@ -94,14 +144,9 @@ switch:
     restore_mode: RESTORE_DEFAULT_ON
 
 script:
-  # Hook run after a wake word started a session. Empty here; extend it with
-  # `- id: !extend wake_word_start_hook` in your own package (e.g. for beam
-  # lock, like the base repo's voice-assistant.yaml does).
   - id: wake_word_start_hook
     then: []
 
-  # Plays one of the audio_file sounds as an announcement.
-  # `sound_file` is the audio_file id as a string (e.g. "wake_word_triggered_sound").
   - id: play_sound
     parameters:
       priority: bool
