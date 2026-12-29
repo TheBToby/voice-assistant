@@ -45,6 +45,15 @@ external_components:
 # The bridge satellite must not talk to Home Assistant at runtime.
 api: !remove
 
+esphome:
+  on_boot:
+    - priority: 370
+      then:
+        - lambda: |-
+            id(voice_assistant_phase) = ${voice_assist_idle_phase_id};
+            id(init_in_progress) = false;
+        - script.execute: control_leds
+
 # --- Notification sounds (CC BY 4.0, from the Respeaker core repo) ----------
 audio_file:
   - id: wake_word_triggered_sound
