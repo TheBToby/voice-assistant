@@ -10,17 +10,11 @@
 external_components:
   - source:
       type: git
-      url: https://github.com/formatBCE/Respeaker-XVF3800-ESPHome-integration
-      ref: ${respeaker_ref}
+      url: https://github.com/formatBCE/Respeaker-ESPHome-integration
+      ref: ${respeaker_lite_ref}
     components:
       - respeaker_xvf3800
       - aic3104
-    refresh: 0s
-  - source:
-      type: git
-      url: https://github.com/formatBCE/Respeaker-Lite-ESPHome-integration
-      ref: ${respeaker_lite_ref}
-    components:
       - decimator
     refresh: 0s
   - source:
@@ -126,6 +120,20 @@ media_player:
                 id: media_mixing_input
                 decibel_reduction: 0
                 duration: 1.0s
+  - id: !extend external_media_player
+    on_mute:
+      - delay: 100ms
+      - script.execute: control_leds_volume_changed
+    on_unmute:
+      - delay: 100ms
+      - script.execute: control_leds_volume_changed
+    on_volume:
+      if:
+        condition:
+          - lambda: return !id(init_in_progress);
+        then:
+          - delay: 100ms
+          - script.execute: control_leds_volume_changed
 
 switch:
   - platform: template

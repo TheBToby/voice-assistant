@@ -17,7 +17,7 @@
 #   3. Start the bridge server (docker compose up, see README) and set
 #      `bridge_url` to its address.
 #
-# Requires ESPHome 2026.11 or newer. The native API exposes device entities;
+# Requires ESPHome 2026.12 or newer. The native API exposes device entities;
 # conversation audio still uses only va_bridge and the Mistral bridge.
 # =============================================================================
 
@@ -30,10 +30,8 @@ substitutions:
   # This repository (packages + va_bridge component). Set to your fork.
   voice_assistant_repo: https://github.com/YOUR-USER/voice-assistant
   voice_assistant_ref: main
-  # Base hardware repo (XVF3800 drivers, hardware package).
-  respeaker_ref: 2026.11.0
-  # Satellite core repo (core/base.yaml: phase ids, globals, boot logic).
-  respeaker_lite_ref: 2026.11.0
+  # Unified ReSpeaker repository: core, XVF3800 packages, components and DSP firmware.
+  respeaker_lite_ref: 2026.12.6
 
   # --- Bridge connection ----------------------------------------------------
   # WebSocket endpoint of the bridge server (server/app/main.py: /api/ws).
@@ -117,6 +115,8 @@ esp32:
       CONFIG_BT_BLE_DYNAMIC_ENV_MEMORY: "y"
       CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC: "y"
       CONFIG_MBEDTLS_SSL_PROTO_TLS1_3: "y"
+    advanced:
+      flash_chip: gd
 
 wifi:
   ssid: !secret wifi_ssid
@@ -158,26 +158,20 @@ psram:
   ignore_not_found: false
 
 packages:
-  # 1. Board hardware: I2S buses (XVF3800 is clock master, ESP32 runs as
-  #    I2S secondary/slave), microphone chain, speaker mixer, DSP, codec.
-  hardware:
-    url: https://github.com/TheBToby/Respeaker-XVF3800-Pipecat
-    ref: ${respeaker_ref}
-    refresh: 1d
-    files:
-      - packages/hardware.yaml
-
-  # 2. Satellite core base: phase id substitutions, globals
-  #    (voice_assistant_phase, init_in_progress), WiFi LED hooks, buttons.
-  #    Its native API block is retained and encrypted in this device file.
   core_base:
-    url: https://github.com/formatBCE/Respeaker-Lite-ESPHome-integration
+    url: https://github.com/formatBCE/Respeaker-ESPHome-integration
     ref: ${respeaker_lite_ref}
     refresh: 1d
     files:
       - packages/core/base.yaml
 
-  # 3. Our glue: external components, API readiness, sounds, media and switches.
+  hardware:
+    url: https://github.com/formatBCE/Respeaker-ESPHome-integration
+    ref: ${respeaker_lite_ref}
+    refresh: 1d
+    files:
+      - packages/xvf3800/hardware.yaml
+
   bridge_base:
     url: ${voice_assistant_repo}
     ref: ${voice_assistant_ref}
@@ -185,7 +179,27 @@ packages:
     files:
       - firmware/packages/bridge-base.yaml
 
-  # 4. LED ring state machine (standalone, substitution-driven).
+  bridge_hardware:
+    url: ${voice_assistant_repo}
+    ref: ${voice_assistant_ref}
+    refresh: 1d
+    files:
+      - firmware/packages/bridge-hardware.yaml
+
+  leds:
+    url: https://github.com/formatBCE/Respeaker-ESPHome-integration
+    ref: ${respeaker_lite_ref}
+    refresh: 1d
+    files:
+      - packages/xvf3800/leds.yaml
+
+  leds_remove:
+    url: ${voice_assistant_repo}
+    ref: ${voice_assistant_ref}
+    refresh: 1d
+    files:
+      - firmware/packages/leds-remove.yaml
+
   leds_bridge:
     url: ${voice_assistant_repo}
     ref: ${voice_assistant_ref}
@@ -193,7 +207,6 @@ packages:
     files:
       - firmware/packages/leds-bridge.yaml
 
-  # 5. va_bridge component config + wake word engine.
   bridge:
     url: ${voice_assistant_repo}
     ref: ${voice_assistant_ref}
@@ -201,7 +214,6 @@ packages:
     files:
       - firmware/packages/bridge.yaml
 
-  # 6. Wake word handler — must come LAST, after bridge.yaml.
   bridge_wake:
     url: ${voice_assistant_repo}
     ref: ${voice_assistant_ref}

@@ -1,0 +1,4 @@
+agent_type = "agent"
+display_name = "Voice Assistant"
+description = "Voice Assistant project agent; canonical instructions are automatically loaded from AGENTS.md at the repository root."
+system_prompt_id = "cli"

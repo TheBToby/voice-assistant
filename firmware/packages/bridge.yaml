@@ -14,7 +14,7 @@ va_bridge:
   microphone:
     microphone: i2s_mics
     channels: 0
-  speaker: pipecat_resampling_speaker
+  speaker: va_bridge_resampling_speaker
   on_phase:
     - lambda: |-
         int p = ${voice_assist_idle_phase_id};
@@ -112,6 +112,15 @@ text_sensor:
       return std::string("not_ready");
 
 sensor:
+  - platform: template
+    id: voice_direction
+    name: Voice Direction
+    icon: "mdi:compass-outline"
+    unit_of_measurement: "°"
+    accuracy_decimals: 0
+    disabled_by_default: true
+    force_update: true
+    update_interval: never
   - platform: wifi_signal
     id: wifi_signal_sensor
     name: "WiFi signal"
@@ -135,6 +144,18 @@ switch:
     entity_category: config
     optimistic: true
     restore_mode: RESTORE_DEFAULT_OFF
+    on_turn_on:
+      - if:
+          condition:
+            lambda: return !id(init_in_progress);
+          then:
+            - script.execute: control_leds
+    on_turn_off:
+      - if:
+          condition:
+            lambda: return !id(init_in_progress);
+          then:
+            - script.execute: control_leds
 
 select:
   - platform: template

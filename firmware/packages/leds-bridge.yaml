@@ -1,9 +1,3 @@
-# =============================================================================
-# LED ring package for the bridge satellite. The ring is written through the
-# XVF3800 driver; the RGB light and color presets only control the YAML ring
-# renderer. No timer or Home Assistant voice entities are required.
-# =============================================================================
-
 substitutions:
   led_brightness: "0.35"
   led_color_idle: "0x001028"
@@ -13,120 +7,6 @@ substitutions:
   led_color_error: "0xFF0000"
   led_color_off: "0x000000"
   mic_mute_leds: "1, 4, 7, 10"
-
-globals:
-  - id: led_error_blink_on
-    type: bool
-    restore_value: no
-    initial_value: 'false'
-  - id: led_user_color_r
-    type: float
-    restore_value: yes
-    initial_value: '0.0'
-  - id: led_user_color_g
-    type: float
-    restore_value: yes
-    initial_value: '16.0'
-  - id: led_user_color_b
-    type: float
-    restore_value: yes
-    initial_value: '40.0'
-  - id: led_user_color_valid
-    type: bool
-    restore_value: no
-    initial_value: 'false'
-  - id: led_user_brightness
-    type: float
-    restore_value: no
-    initial_value: '${led_brightness}'
-
-output:
-  - platform: template
-    id: led_ring_out_r
-    type: float
-    write_action:
-      - lambda: |-
-          return;
-  - platform: template
-    id: led_ring_out_g
-    type: float
-    write_action:
-      - lambda: |-
-          return;
-  - platform: template
-    id: led_ring_out_b
-    type: float
-    write_action:
-      - lambda: |-
-          return;
-
-light:
-  - platform: rgb
-    id: led_ring_light
-    name: "LED Ring"
-    icon: mdi:led-strip-variant
-    red: led_ring_out_r
-    green: led_ring_out_g
-    blue: led_ring_out_b
-    restore_mode: RESTORE_DEFAULT_ON
-    default_transition_length: 0s
-    gamma_correct: 0
-    on_state:
-      - lambda: |-
-          auto v = id(led_ring_light).remote_values;
-          id(led_user_color_r) = v.get_red() * 255.0f;
-          id(led_user_color_g) = v.get_green() * 255.0f;
-          id(led_user_color_b) = v.get_blue() * 255.0f;
-          id(led_user_color_valid) = true;
-          if (v.is_on()) {
-            id(led_user_brightness) = v.get_brightness();
-          }
-      - script.execute: control_leds
-
-select:
-  - platform: template
-    name: "LED Ring Color Preset"
-    id: user_led_color_preset
-    icon: "mdi:palette"
-    entity_category: config
-    optimistic: true
-    restore_value: true
-    initial_option: "Custom"
-    options:
-      - "Purple"
-      - "Blue"
-      - "Green"
-      - "Yellow"
-      - "Cyan"
-      - "White"
-      - "Orange"
-      - "Pink"
-      - "Custom"
-    on_value:
-      - lambda: |-
-          float r, g, b;
-          if (x == "Purple") {
-            r = 255.0f; g = 0.0f; b = 255.0f;
-          } else if (x == "Blue") {
-            r = 0.0f; g = 0.0f; b = 255.0f;
-          } else if (x == "Green") {
-            r = 0.0f; g = 255.0f; b = 0.0f;
-          } else if (x == "Yellow") {
-            r = 255.0f; g = 255.0f; b = 0.0f;
-          } else if (x == "Cyan") {
-            r = 0.0f; g = 255.0f; b = 255.0f;
-          } else if (x == "White") {
-            r = 255.0f; g = 255.0f; b = 255.0f;
-          } else if (x == "Orange") {
-            r = 255.0f; g = 128.0f; b = 0.0f;
-          } else if (x == "Pink") {
-            r = 255.0f; g = 50.0f; b = 200.0f;
-          } else {
-            return;
-          }
-          auto call = id(led_ring_light).make_call();
-          call.set_rgb(r / 255.0f, g / 255.0f, b / 255.0f);
-          call.perform();
 
 api:
   actions:
@@ -147,90 +27,148 @@ api:
             id: user_led_color_preset
             option: "Custom"
 
-script:
-  - id: led_show
-    parameters:
-      color: int
+interval:
+  - interval: 50ms
+    id: led_animation_interval
     then:
       - lambda: |-
-          uint32_t c = (uint32_t) color;
-          float b = id(led_user_brightness);
-          uint8_t r = (uint8_t) (((c >> 16) & 0xFF) * b);
-          uint8_t g = (uint8_t) (((c >> 8) & 0xFF) * b);
-          uint8_t bl = (uint8_t) ((c & 0xFF) * b);
-          uint32_t pixel = ((uint32_t) r << 16) | ((uint32_t) g << 8) | (uint32_t) bl;
-          uint32_t colors[12];
-          for (int i = 0; i < 12; i++) colors[i] = pixel;
-          id(respeaker).set_led_ring(colors);
+          if (id(volume_display_active)) {
+            id(update_volume_display_effect).execute();
+            return;
+          }
+          std::string effect = id(current_led_effect);
+          if (effect == "off") {
+            uint32_t colors[12] = {0};
+            id(respeaker).set_led_ring(colors);
+          } else if (effect == "solid") {
+            id(update_solid_effect).execute();
+          } else if (effect == "breathe") {
+            id(update_breathe_effect).execute();
+          } else if (effect == "rainbow") {
+            id(update_rainbow_effect).execute();
+          } else if (effect == "comet_cw") {
+            id(update_comet_cw_effect).execute();
+          } else if (effect == "comet_ccw") {
+            id(update_comet_ccw_effect).execute();
+          } else if (effect == "twinkle") {
+            id(update_twinkle_effect).execute();
+          } else if (effect == "led_beam") {
+            id(update_led_beam_effect).execute();
+          } else if (effect == "muted") {
+            id(update_muted_effect).execute();
+          }
 
+script:
   - id: control_leds
     mode: single
     then:
       - lambda: |-
-          float b = id(led_user_brightness);
-          uint32_t colors[12] = {0};
-
-          if (id(mic_mute_switch).state && !id(respeaker).is_failed()) {
-            constexpr int MUTE_LEDS[] = {${mic_mute_leds}};
-            uint32_t c = ${led_color_error};
-            uint8_t r = (uint8_t) (((c >> 16) & 0xFF) * b);
-            uint8_t g = (uint8_t) (((c >> 8) & 0xFF) * b);
-            uint8_t bl = (uint8_t) ((c & 0xFF) * b);
-            uint32_t pixel = ((uint32_t) r << 16) | ((uint32_t) g << 8) | (uint32_t) bl;
-            for (int i : MUTE_LEDS) colors[i] = pixel;
-            id(respeaker).set_led_ring(colors);
-            return;
-          }
-
-          uint32_t c = ${led_color_idle};
-          if (id(respeaker).is_failed() || !id(wifi_id).is_connected() || !id(api_id).is_connected()) {
-            c = ${led_color_error};
-          } else {
-            int phase = id(voice_assistant_phase);
-            if (phase == ${voice_assist_listening_for_command_phase_id} ||
-                phase == ${voice_assist_waiting_for_command_phase_id}) {
-              c = ${led_color_listening};
-            } else if (phase == ${voice_assist_thinking_phase_id}) {
-              c = ${led_color_thinking};
-            } else if (phase == ${voice_assist_replying_phase_id}) {
-              c = ${led_color_speaking};
-            } else if (phase == ${voice_assist_error_phase_id} ||
-                       phase == ${voice_assist_not_ready_phase_id}) {
-              c = ${led_color_error};
-            } else if (phase == ${voice_assist_idle_phase_id}) {
-              if (!id(led_ring_light).current_values.is_on()) {
-                c = ${led_color_off};
-              } else if (id(led_user_color_valid)) {
-                uint8_t r = (uint8_t) id(led_user_color_r);
-                uint8_t g = (uint8_t) id(led_user_color_g);
-                uint8_t bl = (uint8_t) id(led_user_color_b);
-                c = ((uint32_t) r << 16) | ((uint32_t) g << 8) | (uint32_t) bl;
-              }
+          const int phase = id(voice_assistant_phase);
+          const bool beam_poll =
+              (phase == ${voice_assist_idle_phase_id} && id(beam_lock_enabled).state) ||
+              phase == ${voice_assist_waiting_for_command_phase_id} ||
+              phase == ${voice_assist_listening_for_command_phase_id};
+          static int last_beam_poll = -1;
+          if (beam_poll != last_beam_poll) {
+            if (beam_poll) {
+              id(beam_direction).start_poller();
+            } else {
+              id(beam_direction).stop_poller();
             }
+            last_beam_poll = beam_poll;
           }
-          uint8_t r = (uint8_t) (((c >> 16) & 0xFF) * b);
-          uint8_t g = (uint8_t) (((c >> 8) & 0xFF) * b);
-          uint8_t bl = (uint8_t) ((c & 0xFF) * b);
-          uint32_t pixel = ((uint32_t) r << 16) | ((uint32_t) g << 8) | (uint32_t) bl;
-          for (int i = 0; i < 12; i++) colors[i] = pixel;
-          id(respeaker).set_led_ring(colors);
 
-interval:
-  - interval: 500ms
-    then:
-      - if:
-          condition:
-            lambda: return id(voice_assistant_phase) == ${voice_assist_error_phase_id};
-          then:
-            - lambda: id(led_error_blink_on) = !id(led_error_blink_on);
-            - if:
-                condition:
-                  lambda: return id(led_error_blink_on);
-                then:
-                  - script.execute:
-                      id: led_show
-                      color: !lambda return ${led_color_error};
-                else:
-                  - script.execute:
-                      id: led_show
-                      color: !lambda return ${led_color_off};
+          id(led_force_update) = false;
+          std::string effect = "off";
+          float r = 0.0f;
+          float g = 0.0f;
+          float b = 0.0f;
+          float speed = 0.0f;
+          float brightness = ${led_brightness};
+          auto set_color = [&](uint32_t value) {
+            r = (float) ((value >> 16) & 0xFF);
+            g = (float) ((value >> 8) & 0xFF);
+            b = (float) (value & 0xFF);
+          };
+
+          if (id(respeaker).is_failed()) {
+            effect = "breathe";
+            set_color(0xC80000);
+            speed = 0.5f;
+            brightness = 0.6f;
+          } else if (id(factory_reset_phase) == 2) {
+            effect = "solid";
+            set_color(${led_color_error});
+            speed = 1.0f;
+            brightness = 1.0f;
+          } else if (id(factory_reset_phase) == 1) {
+            effect = "breathe";
+            set_color(0xFF6400);
+            speed = 3.0f;
+            brightness = 0.8f;
+          } else if (id(improv_ble_in_progress)) {
+            effect = "twinkle";
+            set_color(0xFFC8A0);
+            speed = 10.0f;
+            brightness = 0.8f;
+          } else if (id(init_in_progress)) {
+            effect = "twinkle";
+            set_color(0x14C8FA);
+            speed = id(wifi_id).is_connected() ? 20.0f : 4.0f;
+            brightness = id(wifi_id).is_connected() ? 1.0f : 0.6f;
+          } else if (!id(wifi_id).is_connected() || !id(api_id).is_connected()) {
+            effect = "twinkle";
+            set_color(${led_color_error});
+            speed = 10.0f;
+            brightness = 0.4f;
+          } else if (phase == ${voice_assist_waiting_for_command_phase_id}) {
+            id(animated_beam_position) = id(beam_direction).state;
+            effect = "led_beam";
+            set_color(${led_color_listening});
+          } else if (phase == ${voice_assist_listening_for_command_phase_id}) {
+            effect = "led_beam";
+            set_color(${led_color_listening});
+          } else if (phase == ${voice_assist_thinking_phase_id}) {
+            effect = "breathe";
+            set_color(${led_color_thinking});
+            speed = 1.0f;
+          } else if (phase == ${voice_assist_replying_phase_id}) {
+            effect = "comet_ccw";
+            set_color(${led_color_speaking});
+            speed = 1.0f;
+          } else if (phase == ${voice_assist_error_phase_id}) {
+            effect = "breathe";
+            set_color(${led_color_error});
+            speed = 3.0f;
+          } else if (phase == ${voice_assist_not_ready_phase_id}) {
+            effect = "twinkle";
+            set_color(${led_color_error});
+            speed = 5.0f;
+          } else if (id(mic_mute_switch).state) {
+            effect = "muted";
+            set_color(${led_color_idle});
+          } else if (phase == ${voice_assist_idle_phase_id} && id(led_ring_light).current_values.is_on()) {
+            effect = id(user_idle_effect);
+            r = id(user_led_ring_color_r);
+            g = id(user_led_ring_color_g);
+            b = id(user_led_ring_color_b);
+            speed = id(user_idle_speed);
+            brightness = 1.0f;
+          } else {
+            effect = "off";
+            set_color(${led_color_off});
+            brightness = 0.0f;
+          }
+
+          id(effect_color_r) = r;
+          id(effect_color_g) = g;
+          id(effect_color_b) = b;
+          id(effect_speed) = speed;
+          id(effect_brightness) = brightness;
+          id(current_led_effect) = effect;
+          if (effect == "off") {
+            uint32_t colors[12] = {0};
+            id(respeaker).set_led_ring(colors);
+          } else {
+            id(last_led_update_time) = millis();
+          }

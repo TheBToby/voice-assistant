@@ -37,6 +37,8 @@ Satellit (ESP32-S3)              Bridge-Server (Docker)                  Mistral
 - [Schritt 2: Bridge-Server starten](#schritt-2-bridge-server-starten)
 - [Schritt 3: Firmware bauen und flashen](#schritt-3-firmware-bauen-und-flashen)
 - [Home Assistant: Device und Abnahme](#home-assistant-device-und-abnahme)
+- [Projektvorgaben und Mistral Vibe](#projektvorgaben-und-mistral-vibe)
+- [Timer und Alarm](#timer-und-alarm)
 - [Konfiguration: Env-Variablen](#konfiguration-env-variablen)
 - [Netzwerk / Firewall zwischen den Zonen](#netzwerk--firewall-zwischen-den-zonen)
 - [Testen](#testen)
@@ -158,13 +160,13 @@ externe `va_bridge`-Komponente lädt der Builder zur Compile-Zeit von GitHub.
 
 1. **Quellstand veröffentlichen**: Pushe den gewünschten Stand nach GitHub.
    Trage in `firmware/xvf3800-bridge.yaml` bei `voice_assistant_repo` die URL
-   deines Repositories ein. Für den Stand aus PR #2 ist
-   `voice_assistant_ref: vibe/fix-wake-session-9003cb` geeignet; nach dessen
+   deines Repositories ein. Für diesen Änderungsstand ist
+   `voice_assistant_ref: vibe/respeaker-reference-9003cb` geeignet; nach einem
    Merge kann `main` verwendet werden. Die Quelle für `va_bridge` bleibt
    ausdrücklich `path: firmware/components`.
 2. **Device anlegen**: Im HA ESPHome Device Builder ein neues Device anlegen
    und den kompletten Inhalt von `firmware/xvf3800-bridge.yaml` einfügen.
-   Voraussetzung ist **ESPHome 2026.11 oder neuer**.
+   Voraussetzung ist **ESPHome 2026.12 oder neuer**.
 3. **Secrets lokal anlegen**: `firmware/secrets.yaml.example` als Vorlage für
    `secrets.yaml` neben der Device-YAML im Builder verwenden. Die Datei ist
    durch `.gitignore` ausgeschlossen und darf niemals committed werden.
@@ -188,6 +190,7 @@ externe `va_bridge`-Komponente lädt der Builder zur Compile-Zeit von GitHub.
    | Substitution | Bedeutung | Default |
    |---|---|---|
    | `voice_assistant_repo` / `voice_assistant_ref` | Git-Quelle der lokalen Packages und Komponente | siehe Datei |
+   | `respeaker_lite_ref` | Einheitliche ReSpeaker-Referenz für Core, Hardware, LEDs, Komponenten und DSP-Firmware | `2026.12.6` |
    | `bridge_url` | WebSocket-Endpunkt der Bridge | `ws://192.168.1.10:8000/api/ws` |
    | `bridge_token` | Shared Token (wie `SATELLITE_AUTH_TOKEN`) | leer |
    | `api_port` | Native ESPHome-API, separat von der Bridge | `6053` |
@@ -230,10 +233,12 @@ externe `va_bridge`-Komponente lädt der Builder zur Compile-Zeit von GitHub.
    Hardwaretest sind bewusst **nicht** durch die statischen Repository-Prüfungen
    ersetzt.
 
-Hardware-Hinweise (aus dem Basis-Repo übernommen): Der XVF3800 ist I2S-Clock-
-Master, der ESP32 läuft als I2S-Secondary (Slave); die XVF3800-Firmware-Version
-wird beim Boot gelesen und ESPHome wartet darauf (on_boot-Logik in
-`hardware.yaml`).
+Hardware-Hinweise (aus `packages/xvf3800/hardware.yaml` der einheitlichen
+Referenz): Der XVF3800 ist I2S-Clock-Master, der ESP32 läuft als
+I2S-Secondary (Slave) am Full-Duplex-Bus. Die DSP-Firmware `1.1.0` wird beim
+Boot geprüft; Output Gain, DSP-Reflash und die aktualisierten DSP-/Codec-
+Entitäten stammen aus demselben Package. Die Standard-ESPHome-Komponenten
+bleiben dagegen direkt in `firmware/xvf3800-bridge.yaml` editierbar.
 
 ## Home Assistant: Device und Abnahme
 
@@ -243,12 +248,15 @@ wird beim Boot gelesen und ESPHome wartet darauf (on_boot-Logik in
    `api_key` aus `secrets.yaml` eingeben. Die native API ist verschlüsselt.
 2. Erwartete sichtbare Entitäten sind insbesondere **Microphone Mute**,
    **Firmware Version**, **DSP Status**, **ASR output gain**, **AGC max gain
-   (comms)**, **DSP route**, **Mute sound**, **Wake sound**, **WiFi signal**,
-   **Mistral Bridge connected**, **Mistral Bridge phase**, **Stop Mistral
-   conversation**, **Beam lock**, **Wake word sensitivity**, **Media Player**,
-   **Sendspin Group Media Player**, **LED Ring** und **LED Ring Color Preset**.
-   Die Hardware-Entitäten stammen aus `packages/hardware.yaml`; die
-   Bridge-Entitäten aus `firmware/packages/bridge.yaml`.
+   (comms)**, **Output gain**, **DSP route**, **Voice Direction**, **Reflash
+   DSP firmware**, **Mute sound**, **Wake sound**, **WiFi signal**, **Mistral
+   Bridge connected**, **Mistral Bridge phase**, **Stop Mistral conversation**,
+   **Beam lock**, **Wake word sensitivity**, **Media Player**, **Sendspin Group
+   Media Player**, **LED Ring** und **LED Ring Color Preset**. Voice Direction
+   und Reflash DSP firmware sind standardmäßig deaktiviert und können in HA
+   aktiviert werden. Die Hardware-Entitäten stammen aus
+   `packages/xvf3800/hardware.yaml`; die Bridge-Entitäten aus
+   `firmware/packages/bridge.yaml`.
 3. Es darf **kein** HA-Voice-Assistant-/Assist-Pipeline-Eintrag und keine
    `voice_assistant:`-Komponente am Satelliten geben. Die globale Variable
    `voice_assistant_phase` dient ausschließlich der lokalen LED-Anzeige.
@@ -271,6 +279,49 @@ wird beim Boot gelesen und ESPHome wartet darauf (on_boot-Logik in
    conversation** muss denselben lokalen Stop-Pfad auslösen.
 7. Media und LEDs getrennt testen: Eine Announcement-/Media-Wiedergabe und
    Sendspin-Pairing (mDNS + TCP `8928`, Pairing-Code) funktionieren ohne
+   Voice-Pipeline. LED-Farbe, Helligkeit, Effekte und Farbpresets verändern
+   den Ring; Bridge-Phasen und Mute haben weiterhin Vorrang. Die
+   Volume-Anzeige erscheint nach einer Lautstärkeänderung kurzzeitig.
+7. Timers/Alarm/Snooze sind absichtlich **nicht** in der Firmware enthalten:
+   Die Original-Packages verlangen `voice_assistant`-Trigger, HA-Voice-Events
+   und `timer_ringing`-Abhängigkeiten. Es wurden keine Platzhalter-Stubs
+   eingebaut. Die empfohlene externe Umsetzung ist unter
+   [Timer und Alarm](#timer-und-alarm) beschrieben.
+
+## Projektvorgaben und Mistral Vibe
+
+Die kanonische Projektvorgabe liegt versioniert in [`AGENTS.md`](AGENTS.md).
+Vibe lädt sie für vertrauenswürdige Projektordner automatisch in den
+Systemprompt. Für eine alternative Agent-Konfiguration ist
+[`.vibe/agents/voice-assistant.toml`](.vibe/agents/voice-assistant.toml)
+enthalten. Sie verweist auf `AGENTS.md` und behält ausdrücklich den
+Standard-CLI-Prompt bei; Projektregeln werden nicht dupliziert:
+
+```bash
+vibe --agent voice-assistant
+```
+
+Den projektbezogenen Trust-Dialog für den Repository-Ordner bestätigen. Änderungen
+an den Projektvorgaben gehören ausschließlich in `AGENTS.md`. Die Vibe-Doku
+beschreibt [Custom Agents](https://docs.mistral.ai/vibe/code/cli/agents) und
+die [Konfiguration](https://docs.mistral.ai/vibe/code/cli/configuration).
+
+## Timer und Alarm
+
+Die Empfehlung steht ausführlich in
+[`docs/timers-alarm-recommendation.md`](docs/timers-alarm-recommendation.md).
+Kernpunkt: **nicht als alleiniges Skill im Voice Agent**. Der gespeicherte
+Mistral Studio Agent soll eng begrenzte Tools beziehungsweise einen
+serverseitigen Workspace-Connector verwenden. Die persistente Planung liegt in
+nativen HA-Helfern (`timer`, `input_datetime`, `input_boolean`, `schedule`) und
+Automationen mit nativen Triggern wie `timer.finished` und `time`.
+
+Dadurch laufen Timer und Wecker ohne offene Voice-Session, ohne MCP in Bridge
+oder Firmware und ohne HA-Voice-Pipeline. Ein lokaler Signalton verwendet den
+vorhandenen Nicht-Voice-Media-Player; optional kommt eine mobile Benachrichtigung
+dazu. Ein Skill kann später die Tool-Bedienung erklären, ersetzt aber weder
+Tool noch Scheduler. Snooze und lokale Stop-Wörter sind erst nach einer
+eigenständigen, vollständig Nicht-Voice-Alarmzustandsmaschine sinnvoll.
    Voice-Pipeline. LED-Farbe, Helligkeit und Farbpresets verändern den Ring;
    Bridge-Phasen und Mute haben weiterhin Vorrang.
 8. Timers/Alarm/Snooze sind absichtlich **nicht** enthalten: Die
@@ -468,32 +519,35 @@ erweitert werden.
   mit linearer Interpolation. Die Satelliten-Seite bleibt unverändert.
 - **Downlink nur während "speaking"**: Der SDK-Mixer emitiert kontinuierlich
   20-ms-Blöcke (inkl. Rauschboden); die Bridge reicht nur Blöcke während der
-  Sprech-Phase weiter und verwirft sie nach einem erlaubten Barge-in — sonst
-  würde Dauer-Stille gestreamt.
-- **Nur selektive Original-Bausteine**: `packages/base.yaml`,
-  `voice-assistant.yaml`, `pipecat*.yaml`, das Core-`media-player.yaml`,
-  `timers-alarm.yaml` und das originale `leds.yaml` werden nicht importiert.
-  Die Device-YAML lädt `hardware.yaml` und `core/base.yaml`; die native API
-  bleibt aktiviert und wird in der Geräte-YAML mit `!secret api_key`
-  verschlüsselt. `bridge-base.yaml` enthält API-Bereitschaft, Sounds und die
-  voice-frei umgebaute Media-/Sendspin-Konfiguration. `leds-bridge.yaml`
-  besitzt die einzige `control_leds`-Implementierung sowie LED Ring und
-  Farbpresets. `bridge.yaml` und `bridge-wake.yaml` koppeln Wake Word, Beam
-  Lock, Ducking und LED-Phasen ausschließlich an `va_bridge`.
+  Sprech-Phase weiter und verwirft nach Barge-in — sonst würde Dauer-Stille
+  gestreamt.
+- **Einheitliche ReSpeaker-Referenz**: Core, Hardware, Komponenten, DSP-Firmware
+  und LED-Engine stammen aus `formatBCE/Respeaker-ESPHome-integration` Release
+  `2026.12.6`. Nicht importiert werden die Complete-Packages für XVF3800-Basis,
+  Voice Assistant, Media Player und Timers/Alarm. Die Standard-ESPHome-
+  Komponenten bleiben in der Geräte-YAML editierbar.
+- **Bridge-Hardware**: `bridge-hardware.yaml` ergänzt den vom Referenz-
+  Hardware-Package nicht mehr enthaltenen Mixer-Eingang
+  `va_bridge_mixing_input` und den Resampler `va_bridge_resampling_speaker`.
+- **LED-Adaption**: Die neue LED-Engine wird direkt geladen. `leds-remove.yaml`
+  entfernt Timer-Skripte und die ursprünglichen Dispatcher; `leds-bridge.yaml`
+  legt danach die voice- und timerfreien Varianten an. Es existiert genau ein
+  `control_leds`; LED Ring, Effekte und Farbpresets kommen aus der Referenz.
 - **Timers/Alarm/Snooze ausgelassen**: Die Originalimplementierung hängt an
   HA-Voice-Triggern, Voice-Events und `timer_ringing`. Sie wurde nicht
-  unvollständig umgebaut und nicht durch Stubs ersetzt.
-- **Downlink Kette**: `pipecat_resampling_speaker` aus `hardware.yaml` wird
-  wiederverwendet (Id-Behaltung, keine Hardware-Änderung).
+  unvollständig umgebaut und nicht durch Stubs ersetzt. Die externe
+  Architekturempfehlung ist unter [Timer und Alarm](#timer-und-alarm) verlinkt.
 - **STT-Spracherkennung**: Steht im Agenten auf Auto-Detect, kann bei
   synthetischer Test-Sprache die Sprache falsch raten (im E2E-Test Deutsch →
   Russisch/Englisch transkribiert). Für Deutsch im Studio-Agenten
   `stt.language: "de"` setzen.
-- **Getestet**: Server-Pipeline (24 Tests + In-Process-Smoke-Test), die
-  ESPHome-2026.11-`config`-Validierung und `compile --only-generate` der
-  zusammengeführten Firmware (beides ohne Compiler/Firmware-Build). Zuvor wurde
-  die Bridge außerdem gegen einen echten Studio-Agenten
-  getestet (Session-Init, Connect, Sprach-Uplink → Transkript → Agenten-Antwort
+- **Getestet**: Server-Pytest und In-Process-Smoke-Test sowie die
+  ESPHome-2026.12-`config`-Validierung und `compile --only-generate` der
+  zusammengeführten Firmware (beides ohne Compiler/Firmware-Build). Die
+  gemergte Konfiguration enthält keine Timer-IDs, keine
+  `voice_assistant:`-Komponente und genau einen LED-Dispatcher. Zuvor wurde
+  die Bridge außerdem gegen einen echten Studio-Agenten getestet
+  (Session-Init, Connect, Sprach-Uplink → Transkript → Agenten-Antwort
   als Downlink-Audio, Phasen-Folge listening/thinking/speaking/listening und
   sauberes Session-Ende). **Nicht getestet**: Firmware-Compile im HA Builder,
   OTA-/USB-Flash, HA-Entity-Darstellung, Sendspin-Pairing und Audio/LEDs auf
@@ -503,6 +557,11 @@ erweitert werden.
 ## Projektstruktur
 
 ```
+├── AGENTS.md                    # Kanonische Projektvorgabe für Coding Agents
+├── .vibe/agents/
+│   └── voice-assistant.toml     # Alternativer Vibe-Agent mit Verweis auf AGENTS.md
+├── docs/
+│   └── timers-alarm-recommendation.md
 ├── docker-compose.yaml          # Bridge (+ optional coturn, Profil "turn")
 ├── .env.example                 # Env-Referenz (Doku, keine echten Werte)
 ├── scripts/
@@ -518,11 +577,13 @@ erweitert werden.
 │   │   └── session.py           # Voice-Agents-Session: Events, Phasen, Barge-in
 │   └── tests/                   # pytest (Fakes) + In-Process-Smoke-Test
 └── firmware/
-    ├── xvf3800-bridge.yaml      # Geräte-YAML (die eine Datei im HA Builder)
+    ├── xvf3800-bridge.yaml      # Geräte-YAML und editierbare Standardkomponenten
     ├── secrets.yaml.example
     ├── packages/
     │   ├── bridge-base.yaml     # externe Komponenten, API-Bereitschaft, Media
-    │   ├── leds-bridge.yaml     # einzige LED-Zustandsmaschine + Light/Presets
+    │   ├── bridge-hardware.yaml # Bridge-Mixer-Eingang und Resampler
+    │   ├── leds-remove.yaml     # Timer-/Original-LED-Dispatcher entfernen
+    │   ├── leds-bridge.yaml     # voice-/timerfreie LED-Dispatcher
     │   ├── bridge.yaml          # va_bridge, Diagnose, Sensitivität, Beam Lock
     │   └── bridge-wake.yaml     # Wake-Word-Handler (nach bridge.yaml!)
     └── components/va_bridge/    # C++-External-Component (WebSocket-Link)
@@ -537,13 +598,9 @@ Doku-Quellen: [Voice Agents](https://docs.mistral.ai/studio/audio/voice-agents),
 [Sendspin](https://esphome.io/components/sendspin/) und
 [Speaker Source Media Player](https://esphome.io/components/media_player/speaker_source/).
 
-Firmware-Abgleich (jeweils Stand `2026.11.0`): [TheBToby/Respeaker-XVF3800-Pipecat](https://github.com/TheBToby/Respeaker-XVF3800-Pipecat)
-(`packages/hardware.yaml`, `voice-assistant.yaml`, `leds.yaml`),
-[formatBCE/Respeaker-Lite-ESPHome-integration](https://github.com/formatBCE/Respeaker-Lite-ESPHome-integration)
-(`packages/core/base.yaml`, `voice-assistant.yaml`, `media-player.yaml`,
-`timers-alarm.yaml`) und
-[formatBCE/Respeaker-XVF3800-ESPHome-integration](https://github.com/formatBCE/Respeaker-XVF3800-ESPHome-integration)
-(`packages/base.yaml`, `hardware.yaml`, `voice-assistant.yaml`, `leds.yaml`).
-Übernommen wurden nur die oben beschriebenen nicht-Voice-Anteile; die
-Originaldateien dienen als ID- und Abhängigkeitsreferenz, nicht als
-ungepüfter Komplett-Import.
+Firmware-Referenz (Release `2026.12.6`):
+[formatBCE/Respeaker-ESPHome-integration](https://github.com/formatBCE/Respeaker-ESPHome-integration).
+Direkt geladen werden `packages/core/base.yaml`,
+`packages/xvf3800/hardware.yaml` und `packages/xvf3800/leds.yaml`.
+Übernommen wurden nur die oben beschriebenen Nicht-Voice-Anteile; Complete-
+Packages mit HA-Voice- oder Timer-Abhängigkeiten werden nicht importiert.
