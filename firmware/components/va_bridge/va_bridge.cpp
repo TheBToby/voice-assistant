@@ -27,12 +27,36 @@ static void ws_event_trampoline(void *handler_args, esp_event_base_t /*base*/,
   }
 }
 
-// Minimal string extraction for our flat JSON control messages
-// (no JSON parser on the device): find `"key":"value"` / `"key":N`.
+// Minimal extraction for flat JSON control messages, with optional JSON whitespace.
+static void skip_json_whitespace(const std::string &msg, size_t &p) {
+  while (p < msg.size() &&
+         (msg[p] == ' ' || msg[p] == '\t' || msg[p] == '\r' || msg[p] == '\n')) {
+    p++;
+  }
+}
+
+static bool find_json_value(const std::string &msg, const char *key, size_t &p) {
+  size_t search_from = 0;
+  const size_t key_length = std::strlen(key);
+  while (search_from < msg.size()) {
+    p = msg.find(key, search_from);
+    if (p == std::string::npos) return false;
+    size_t cursor = p + key_length;
+    skip_json_whitespace(msg, cursor);
+    if (cursor < msg.size() && msg[cursor] == ':') {
+      p = cursor + 1;
+      skip_json_whitespace(msg, p);
+      return p < msg.size();
+    }
+    search_from = p + key_length;
+  }
+  return false;
+}
+
 static bool parse_string_after_key(const std::string &msg, const char *key, std::string &out) {
-  size_t p = msg.find(key);
-  if (p == std::string::npos) return false;
-  p += std::strlen(key);
+  size_t p = 0;
+  if (!find_json_value(msg, key, p) || msg[p] != '"') return false;
+  p++;
   size_t end = msg.find('"', p);
   if (end == std::string::npos) return false;
   out.assign(msg.data() + p, end - p);
@@ -40,9 +64,8 @@ static bool parse_string_after_key(const std::string &msg, const char *key, std:
 }
 
 static bool parse_uint_after_key(const std::string &msg, const char *key, uint32_t &out) {
-  size_t p = msg.find(key);
-  if (p == std::string::npos) return false;
-  p += std::strlen(key);
+  size_t p = 0;
+  if (!find_json_value(msg, key, p)) return false;
   uint32_t v = 0;
   bool any = false;
   while (p < msg.size() && msg[p] >= '0' && msg[p] <= '9') {
@@ -104,13 +127,15 @@ void VaBridge::dump_config() {
   ESP_LOGCONFIG(TAG, "  URL: %s", this->url_.c_str());
   ESP_LOGCONFIG(TAG, "  Token: %s", this->token_.empty() ? "not set" : "set");
   ESP_LOGCONFIG(TAG, "  Barge-in (full duplex): %s", YESNO(this->barge_in_));
+  ESP_LOGCONFIG(TAG, "  Downlink sample rate: %u Hz", (unsigned) this->playback_sample_rate_);
   ESP_LOGCONFIG(TAG, "  Connected: %s", YESNO(this->ws_connected_));
   ESP_LOGCONFIG(TAG, "  Streaming: %s", YESNO(this->streaming_));
 }
 
 void VaBridge::loop() {
   // Mic starvation warning while a session is live.
-  if (this->streaming_ && this->ws_connected_ && this->mic_source_ != nullptr) {
+  if (this->streaming_ && this->ws_connected_ && !this->uplink_blocked_() &&
+      this->mic_source_ != nullptr) {
     const uint32_t now = millis();
     if (this->last_mic_frame_ms_ != 0 && now - this->last_mic_frame_ms_ > 1000 &&
         now - this->mic_warn_ms_ > 5000) {
@@ -128,7 +153,7 @@ void VaBridge::start_session() {
     ESP_LOGW(TAG, "start_session ignored: component not ready");
     return;
   }
-  if (this->streaming_) {
+  if (this->streaming_ || this->start_pending_) {
     ESP_LOGW(TAG, "start_session ignored: session already active");
     return;
   }
@@ -144,12 +169,13 @@ void VaBridge::start_session() {
 }
 
 void VaBridge::stop_session() {
-  if (!this->streaming_ && !this->ws_connected_) {
+  if (!this->streaming_ && !this->ws_connected_ && !this->start_pending_) {
     return;
   }
   ESP_LOGI(TAG, "stopping session (local)");
   this->start_pending_ = false;
   this->end_streaming_();
+  this->flush_playback_();
   if (this->ws_connected_) {
     this->ws_send_text_(R"({"type":"bye"})", 15);
   }
@@ -162,9 +188,10 @@ void VaBridge::stop_session() {
 void VaBridge::begin_streaming_() {
   this->start_pending_ = false;
   this->streaming_ = true;
+  this->agent_speaking_ = false;
+  this->clear_mic_queue_();
   this->playback_started_ = false;
   this->playback_first_byte_ms_ = 0;
-  this->playback_sample_rate_ = 24000;  // refined by session_start message
   this->last_mic_frame_ms_ = millis();
 
   // Tell the resampler speaker what format the downlink arrives in; the
@@ -193,10 +220,14 @@ void VaBridge::begin_streaming_() {
 void VaBridge::end_streaming_() {
   this->streaming_ = false;
   this->start_pending_ = false;
+  this->agent_speaking_ = false;
   if (this->mic_source_ != nullptr) {
     this->mic_source_->stop();
   }
-  // Drop queued uplink audio of the finished session.
+  this->clear_mic_queue_();
+}
+
+void VaBridge::clear_mic_queue_() {
   portENTER_CRITICAL(&this->mic_mux_);
   this->mic_head_ = 0;
   this->mic_fill_ = 0;
@@ -296,13 +327,13 @@ void VaBridge::on_ws_event(int32_t event_id, void *event_data) {
         // Mistral session. Report the error, then reconnect with backoff; the
         // reconnect starts a fresh conversation automatically.
         this->end_streaming_();
+        this->start_pending_ = true;  // auto-restart on reconnect
         for (auto *t : this->error_triggers_) {
           t->trigger(std::string("connection_lost"));
         }
         for (auto *t : this->end_triggers_) {
           t->trigger(std::string("connection_lost"));
         }
-        this->start_pending_ = true;  // auto-restart on reconnect
         this->schedule_reconnect_();
       }
       break;
@@ -331,7 +362,7 @@ void VaBridge::on_ws_event(int32_t event_id, void *event_data) {
                          &this->audio_fill_, &this->audio_mux_,
                          reinterpret_cast<const uint8_t *>(data->data_ptr),
                          data->data_len);
-        if (!this->playback_started_) {
+        if (!this->playback_started_ && this->playback_first_byte_ms_ == 0) {
           this->playback_first_byte_ms_ = millis();
         }
       }
@@ -347,35 +378,47 @@ void VaBridge::on_ws_event(int32_t event_id, void *event_data) {
 
 void VaBridge::handle_text_message_(const std::string &msg) {
   std::string type;
-  if (!parse_string_after_key(msg, "\"type\":\"", type)) {
+  if (!parse_string_after_key(msg, "\"type\"", type)) {
+    ESP_LOGW(TAG, "invalid bridge control message: %s", msg.c_str());
     return;
   }
   if (type == "session_start") {
     uint32_t rate = 0;
-    if (parse_uint_after_key(msg, "\"tts_sample_rate\":", rate) && rate >= 8000 && rate <= 48000) {
-      this->playback_sample_rate_ = rate;
-      if (this->speaker_ != nullptr) {
-        audio::AudioStreamInfo info(16, 1, rate);
-        this->speaker_->stop();
-        this->speaker_->set_audio_stream_info(info);
-        this->speaker_->start();
+    if (parse_uint_after_key(msg, "\"tts_sample_rate\"", rate) && rate >= 8000 && rate <= 48000) {
+      if (rate != this->playback_sample_rate_) {
+        ESP_LOGE(TAG, "session_start sample rate %u does not match configured rate %u",
+                 (unsigned) rate, (unsigned) this->playback_sample_rate_);
+        this->stop_session();
+        for (auto *t : this->error_triggers_) {
+          t->trigger(std::string("sample_rate_mismatch"));
+        }
+        return;
       }
       ESP_LOGI(TAG, "session_start: tts_sample_rate=%u", (unsigned) rate);
     }
   } else if (type == "phase") {
     std::string phase;
-    if (parse_string_after_key(msg, "\"phase\":\"", phase)) {
+    if (parse_string_after_key(msg, "\"phase\"", phase)) {
       ESP_LOGD(TAG, "phase: %s", phase.c_str());
+      bool speaking = phase == "speaking";
+      bool was_speaking = this->agent_speaking_.exchange(speaking);
+      if (speaking && !was_speaking && !this->barge_in_) {
+        this->clear_mic_queue_();
+      }
       for (auto *t : this->phase_triggers_) {
         t->trigger(phase);
       }
     }
   } else if (type == "barge_in") {
-    ESP_LOGI(TAG, "barge-in: flushing playback");
-    this->flush_playback_();
+    if (this->barge_in_) {
+      ESP_LOGI(TAG, "barge-in: flushing playback");
+      this->flush_playback_();
+    } else {
+      ESP_LOGD(TAG, "barge-in ignored: disabled in firmware");
+    }
   } else if (type == "end") {
     std::string reason;
-    parse_string_after_key(msg, "\"reason\":\"", reason);
+    parse_string_after_key(msg, "\"reason\"", reason);
     ESP_LOGI(TAG, "session end from bridge: %s", reason.c_str());
     this->end_streaming_();
     this->close_ws_();
@@ -384,7 +427,7 @@ void VaBridge::handle_text_message_(const std::string &msg) {
     }
   } else if (type == "error") {
     std::string message;
-    parse_string_after_key(msg, "\"message\":\"", message);
+    parse_string_after_key(msg, "\"message\"", message);
     ESP_LOGW(TAG, "bridge error: %s", message.c_str());
     for (auto *t : this->error_triggers_) {
       t->trigger(message);
@@ -399,19 +442,16 @@ void VaBridge::flush_playback_() {
   portEXIT_CRITICAL(&this->audio_mux_);
   this->playback_started_ = false;
   this->playback_first_byte_ms_ = 0;
-  // Stop/start flushes the speaker's own ring and the downstream chain.
+  // The next audio block restarts the speaker after the asynchronous stop.
   if (this->speaker_ != nullptr && !this->speaker_->is_stopped()) {
-    audio::AudioStreamInfo info(16, 1, this->playback_sample_rate_);
     this->speaker_->stop();
-    this->speaker_->set_audio_stream_info(info);
-    this->speaker_->start();
   }
 }
 
 // ------------------------------------------------------------------ uplink
 
 void VaBridge::on_mic_data_(const microphone::AudioCapture &capture) {
-  if (!this->streaming_ || !this->ws_connected_) {
+  if (!this->streaming_ || !this->ws_connected_ || this->uplink_blocked_()) {
     return;
   }
   this->last_mic_frame_ms_ = millis();
@@ -427,10 +467,19 @@ void VaBridge::mic_tx_task_() {
       vTaskDelay(pdMS_TO_TICKS(20));
       continue;
     }
+    if (this->uplink_blocked_()) {
+      this->clear_mic_queue_();
+      vTaskDelay(pdMS_TO_TICKS(2));
+      continue;
+    }
     size_t len = this->ring_pop_(this->mic_buf_, kMicBufBytes, &this->mic_head_,
                                  &this->mic_fill_, &this->mic_mux_, chunk, sizeof(chunk));
     if (len == 0) {
       vTaskDelay(pdMS_TO_TICKS(2));
+      continue;
+    }
+    if (this->uplink_blocked_()) {
+      this->clear_mic_queue_();
       continue;
     }
     int sent = this->ws_send_bin_(reinterpret_cast<const char *>(chunk), (int) len);
@@ -464,7 +513,7 @@ void VaBridge::audio_task_() {
 }
 
 bool VaBridge::drain_audio_() {
-  if (this->speaker_ == nullptr || this->speaker_->is_stopped()) {
+  if (this->speaker_ == nullptr) {
     return false;
   }
   size_t fill;
@@ -488,7 +537,6 @@ bool VaBridge::drain_audio_() {
         now - this->playback_first_byte_ms_ < kPlaybackPrebufferDeadlineMs) {
       return false;
     }
-    this->playback_started_ = true;
   }
 
   uint8_t chunk[1024];
@@ -497,14 +545,23 @@ bool VaBridge::drain_audio_() {
   if (len == 0) {
     return false;
   }
-  size_t accepted = this->speaker_->play(chunk, len);
+  size_t accepted = this->speaker_->play(chunk, len, pdMS_TO_TICKS(100));
+  if (accepted > 0 && !this->playback_started_) {
+    this->playback_started_ = true;
+    ESP_LOGI(TAG, "playback started: %u Hz", (unsigned) this->playback_sample_rate_);
+  }
   if (accepted < len) {
     // Speaker chain full: re-queue the rest at the head.
     portENTER_CRITICAL(&this->audio_mux_);
     size_t rest = len - accepted;
     if (this->audio_fill_ + rest <= kAudioBufBytes) {
-      this->audio_head_ = (this->audio_head_ + kAudioBufBytes - rest) % kAudioBufBytes;
-      std::memcpy(this->audio_buf_ + this->audio_head_, chunk + accepted, rest);
+      size_t head = (this->audio_head_ + kAudioBufBytes - rest) % kAudioBufBytes;
+      size_t first = std::min(rest, kAudioBufBytes - head);
+      std::memcpy(this->audio_buf_ + head, chunk + accepted, first);
+      if (rest > first) {
+        std::memcpy(this->audio_buf_, chunk + accepted + first, rest - first);
+      }
+      this->audio_head_ = head;
       this->audio_fill_ += rest;
     }
     portEXIT_CRITICAL(&this->audio_mux_);

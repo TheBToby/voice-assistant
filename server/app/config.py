@@ -49,9 +49,9 @@ class Settings(BaseSettings):
     # Hard budget for one conversation, independent of activity.
     max_session_duration_ms: int = 120000
     # Full-duplex barge-in. True = inherit the saved agent's
-    # turn.allow_interruptions (recommended); false = force-interrupt off for
-    # this session.
-    barge_in: bool = True
+    # turn.allow_interruptions; false = force interruptions off and keep
+    # reply audio playing despite user transcripts.
+    barge_in: bool = False
 
     # --- Logging -------------------------------------------------------------
     # Python logging level. Case-insensitive; the Dockerfile normalizes the

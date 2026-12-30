@@ -194,7 +194,7 @@ async def start_connected(ws: FakeWS, settings: Settings, client: FakeClient):
 @pytest.mark.asyncio
 async def test_full_turn_pipeline_and_follow_up_timeout():
     client = FakeClient()
-    settings = make_settings()
+    settings = make_settings(barge_in=True)
     ws = FakeWS(incoming=[{"bytes": b"\x00\x01" * 320}])  # one 20 ms chunk @16 kHz
     task, session, agent = await start_connected(ws, settings, client)
 
@@ -234,7 +234,7 @@ async def test_full_turn_pipeline_and_follow_up_timeout():
 @pytest.mark.asyncio
 async def test_barge_in_interrupts_playback():
     client = FakeClient()
-    settings = make_settings(follow_up_timeout_ms=5000)
+    settings = make_settings(follow_up_timeout_ms=5000, barge_in=True)
     ws = FakeWS(incoming=[])
     task, session, agent = await start_connected(ws, settings, client)
 
@@ -261,6 +261,34 @@ async def test_barge_in_interrupts_playback():
     await wait_until(lambda: len(ws.sent_bytes) == 2)
 
     # End via satellite bye.
+    ws.feed({"text": json.dumps({"type": "bye"})})
+    await asyncio.wait_for(task, timeout=2)
+    assert sent_end_reason(ws) == "satellite_bye"
+    assert agent.closed
+
+
+@pytest.mark.asyncio
+async def test_barge_in_disabled_preserves_playback():
+    client = FakeClient()
+    settings = make_settings(follow_up_timeout_ms=5000, barge_in=False)
+    ws = FakeWS(incoming=[])
+    task, session, agent = await start_connected(ws, settings, client)
+
+    assert client.audio.sessions.init_kwargs["turn"] == {"allow_interruptions": False}
+    await agent.emit("agent_state_changed", ev(state="thinking", old_state="listening"))
+    await agent.emit("agent_state_changed", ev(state="speaking", old_state="thinking"))
+    await session._audio.output_audio(b"\x01\x02" * 960)
+    await wait_until(lambda: len(ws.sent_bytes) == 1)
+
+    await agent.emit(
+        "transcript", ev(id="u1", role="user", content="background voice", final=False)
+    )
+    assert "barge_in" not in sent_types(ws)
+    assert sent_phases(ws)[-1] == "speaking"
+
+    await session._audio.output_audio(b"\x01\x02" * 960)
+    await wait_until(lambda: len(ws.sent_bytes) == 2)
+
     ws.feed({"text": json.dumps({"type": "bye"})})
     await asyncio.wait_for(task, timeout=2)
     assert sent_end_reason(ws) == "satellite_bye"
