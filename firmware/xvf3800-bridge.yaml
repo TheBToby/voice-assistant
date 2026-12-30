@@ -50,6 +50,10 @@ substitutions:
   # Swap this URL (and the id) to use your own model — no package changes.
   wake_word_model: https://github.com/OHF-Voice/micro-wake-word/releases/download/okay_nabu_20241226.3/okay_nabu.json
   wake_word_id: okay_nabu
+  # Internal model used only while a session is pending or active.
+  stop_wake_word_model: https://github.com/OHF-Voice/micro-wake-word/releases/download/stop/stop.json
+  # Conservative starting point for a noisy room; tune on the device.
+  stop_wake_word_probability_cutoff: "0.95"
   # Minimum ms between two handled detections (echo debounce).
   wake_debounce_ms: "1000"
 
@@ -60,10 +64,11 @@ substitutions:
   # SATELLITE_DOWNLINK_SAMPLE_RATE on the bridge (default 24000).
   # The resampler speaker converts to 48 kHz.
   tts_sample_rate: "24000"
-  # Full-duplex barge-in: keep the microphone streaming while the assistant
-  # speaks so the bridge can interrupt playback on user speech. Requires the
-  # XVF3800 AEC (comms channel) to suppress the echo.
-  barge_in: "true"
+  # Full-duplex barge-in: true keeps the microphone streaming while the
+  # assistant speaks so the bridge can interrupt playback on user speech.
+  # false gates uplink audio during replies to keep room noise and TTS echo
+  # out of the pipeline; the local Stop wake word still works.
+  barge_in: "false"
   # Follow-up listening window in ms after the assistant finishes speaking
   # (announced to the bridge per session). 0 = no follow-up window.
   follow_up_timeout_ms: "8000"

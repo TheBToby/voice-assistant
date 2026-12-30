@@ -33,6 +33,7 @@ class VaBridge : public Component {
   void set_url(const std::string &url) { this->url_ = url; }
   void set_token(const std::string &token) { this->token_ = token; }
   void set_barge_in(bool barge_in) { this->barge_in_ = barge_in; }
+  void set_sample_rate(uint32_t rate) { this->playback_sample_rate_ = rate; }
   void set_follow_up_timeout_ms(uint32_t ms) { this->follow_up_timeout_ms_ = ms; }
   void set_microphone_source(microphone::MicrophoneSource *mic) { this->mic_source_ = mic; }
   void set_speaker(speaker::Speaker *spk) { this->speaker_ = spk; }
@@ -48,6 +49,9 @@ class VaBridge : public Component {
   void stop_session();
   bool is_connected() const { return this->ws_connected_; }
   bool is_streaming() const { return this->streaming_; }
+  bool is_session_active() const {
+    return this->start_pending_ || this->streaming_ || this->ws_connected_;
+  }
 
   // Called by the esp_websocket_client event trampoline.
   void on_ws_event(int32_t event_id, void *event_data);
@@ -69,6 +73,8 @@ class VaBridge : public Component {
   bool drain_audio_();
   void handle_text_message_(const std::string &msg);
   void flush_playback_();
+  void clear_mic_queue_();
+  bool uplink_blocked_() const { return !this->barge_in_ && this->agent_speaking_; }
 
   int ws_send_bin_(const char *data, int len);
   int ws_send_text_(const char *data, int len);
@@ -81,7 +87,7 @@ class VaBridge : public Component {
 
   std::string url_;
   std::string token_;
-  bool barge_in_{true};
+  bool barge_in_{false};
   uint32_t follow_up_timeout_ms_{8000};
 
   microphone::MicrophoneSource *mic_source_{nullptr};
@@ -90,6 +96,7 @@ class VaBridge : public Component {
   void *ws_handle_{nullptr};
   std::atomic<bool> ws_connected_{false};
   std::atomic<bool> streaming_{false};
+  std::atomic<bool> agent_speaking_{false};
   bool start_pending_{false};
   bool setup_complete_{false};
 

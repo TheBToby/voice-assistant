@@ -83,7 +83,10 @@ versioniert** (Modelle, Voice, Instructions, Tools/MCP, Turn-Verhalten).
 Der Server startet Sessions immer von der neuesten Version; nur wenn
 `MISTRAL_AGENT_VERSION` explizit gesetzt ist, wird eine bestimmte Version
 gepinnt. Session-overrides (z. B. `MISTRAL_VOICE_ID`) gelten nur für die
-jeweilige Session und verändern den gespeicherten Agenten nicht.
+jeweilige Session und verändern den gespeicherten Agenten nicht. Standardmäßig
+setzt `BARGE_IN=false` zusätzlich `turn.allow_interruptions=false` pro Session;
+erst `BARGE_IN=true` erbt wieder die Turn-Konfiguration des gespeicherten
+Agenten.
 
 1. **Agent in Mistral Studio anlegen/prüfen** (Build → Agents): STT-Modell
    (z. B. Voxtral 3 realtime, ggf. `language: "de"` statt Auto-Detect),
@@ -191,10 +194,11 @@ externe `va_bridge`-Komponente lädt der Builder zur Compile-Zeit von GitHub.
    | `bridge_url` | WebSocket-Endpunkt der Bridge | `ws://192.168.1.10:8000/api/ws` |
    | `bridge_token` | Shared Token (wie `SATELLITE_AUTH_TOKEN`) | leer |
    | `api_port` | Native ESPHome-API, separat von der Bridge | `6053` |
-   | `wake_word_model` / `wake_word_id` | Wake-Word-Modell und zugehörige ID | Okay Nabu / `okay_nabu` |
+   | `wake_word_model` / `wake_word_id` | Start-Wake-Word-Modell und zugehörige ID | Okay Nabu / `okay_nabu` |
+   | `stop_wake_word_model` / `stop_wake_word_probability_cutoff` | Internes Stop-Modell nur bei Pending/aktiver Session; konservativer Cutoff | Stop / `0.95` |
    | `mic_gain_factor` | Mikrofon-Gain (Wake-Word-Kanal) | `1` |
-   | `tts_sample_rate` | Downlink-Rate (wie `SATELLITE_DOWNLINK_SAMPLE_RATE`) | `24000` |
-   | `barge_in` | Full-Duplex-Barge-in (AEC erforderlich) | `true` |
+   | `tts_sample_rate` | Feste Downlink-Rate; muss exakt `SATELLITE_DOWNLINK_SAMPLE_RATE` entsprechen | `24000` |
+   | `barge_in` | Full-Duplex-Barge-in; `false` sperrt den Uplink während Antworten | `false` |
    | `follow_up_timeout_ms` | Follow-up-Fenster pro Session | `8000` |
    | `led_*` / `mic_mute_leds` | LED-Farben, Standardhelligkeit, Mute-Positionen | siehe Datei |
    | `name` / `friendly_name` | Gerätename | `xvf3800-voice` |
@@ -202,7 +206,25 @@ externe `va_bridge`-Komponente lädt der Builder zur Compile-Zeit von GitHub.
    Die Wake-Word-Sensitivität ist nach dem Flash als HA-Select editierbar.
    Die übernommenen Cutoff-Werte (`217`, `176`, `143`) stammen aus dem
    Okay-Nabu-Original; bei einem anderen Modell müssen sie modellabhängig
-   geprüft werden.
+   geprüft werden. Sie verändern nur das Startmodell, nicht den separaten
+   Stop-Cutoff.
+
+   Im Idle ist ausschließlich das konfigurierte Startmodell aktiv. Sobald
+   `va_bridge.start` eine Session pending oder aktiv macht, wird es deaktiviert
+   und ausschließlich das interne Stop-Modell aktiviert. Ein erneutes „Okay
+   Nabu“ unterbricht die Session daher nicht. „Stop“ ruft bei Pending/aktiver
+   Session `va_bridge.stop` auf, sendet bei bestehender Verbindung `bye` und
+   schließt den WebSocket; nach dem Session-Ende wird wieder das Startmodell
+   aktiviert. Das aktuelle
+   Stop-Manifest liefert den Trigger-Namen `Stop`; der Handler akzeptiert
+   außerdem `stop`. Der Cutoff `0.95` ist ein konservativer Startwert und muss
+   am Device kalibriert werden. Ein fremdes „Stop“ oder ein Echo des Agenten
+   kann weiterhin eine Erkennung auslösen; absolute Sprecher- oder Geräusch-
+   trennung ist mit einem einzelnen Wake-Word-Modell nicht möglich. Der
+   Barge-in-Schutz gilt während `speaking`; in `listening`/`thinking` bleibt
+   der Mikrofon-Uplink offen, damit Kommandos funktionieren. Mistral-STT und
+   Turn-Detection können Fremdstimmen in diesen Phasen weiterhin als Eingabe
+   interpretieren.
 5. **Kompilieren und Erstflash**: Im Builder zuerst „Validate“ und danach
    „Install“/„Compile“ ausführen. Für die Erstinstallation das XIAO ESP32-S3
    per USB mit dem Rechner verbinden und im Builder „Plug into this computer“
@@ -238,13 +260,24 @@ bleiben dagegen direkt in `firmware/xvf3800-bridge.yaml` editierbar.
 3. Es darf **kein** HA-Voice-Assistant-/Assist-Pipeline-Eintrag und keine
    `voice_assistant:`-Komponente am Satelliten geben. Die globale Variable
    `voice_assistant_phase` dient ausschließlich der lokalen LED-Anzeige.
-4. Wake Word sagen: Im ESPHome-Log müssen `starting session` und danach
+4. „Okay Nabu“ sagen: Im ESPHome-Log müssen `starting session` und danach
    `websocket connected` erscheinen. Die Bridge öffnet erst jetzt die
    WebSocket-Verbindung; vor der Erkennung findet kein Audio-Streaming statt.
-5. Eine Frage stellen: Die Mistral-Antwort muss hörbar sein. Die LED-Phasen
-   Listening/Thinking/Speaking und anschließend Idle müssen zur Bridge passen;
-   **Stop Mistral conversation** beendet die Session über `va_bridge.stop`.
-6. Media und LEDs getrennt testen: Eine Announcement-/Media-Wiedergabe und
+   Ein zweites „Okay Nabu“ während der Session darf sie nicht beenden.
+5. Eine Frage stellen: Die Mistral-Antwort muss hörbar sein. Im Firmware-Log
+   müssen `session_start: tts_sample_rate=24000` und nach den ersten akzeptierten
+   Audio-Bytes `playback started: 24000 Hz` erscheinen; die Bridge protokolliert
+   zusätzlich `metric wake_to_first_audio_ms=...`. Die LED-Phasen
+   Listening/Thinking/Speaking und anschließend Idle müssen zur Bridge passen.
+   Umgebungsgeräusche und fremde Stimmen dürfen bei `barge_in: "false"` und
+   `BARGE_IN=false` die laufende Antwort nicht über Barge-in abbrechen.
+6. „Stop“ während des Pending-Verbindungsaufbaus und während einer aktiven
+   Session sagen: Das Log muss `Stop wake word: stopping the running session`
+   und `stopping session (local)` zeigen. Ein Pending-Reconnect wird abgebrochen;
+   eine bereits aufgebaute Bridge-Session schließt mit `reason=satellite_bye`.
+   Danach muss „Okay Nabu“ wieder eine neue Session starten. **Stop Mistral
+   conversation** muss denselben lokalen Stop-Pfad auslösen.
+7. Media und LEDs getrennt testen: Eine Announcement-/Media-Wiedergabe und
    Sendspin-Pairing (mDNS + TCP `8928`, Pairing-Code) funktionieren ohne
    Voice-Pipeline. LED-Farbe, Helligkeit, Effekte und Farbpresets verändern
    den Ring; Bridge-Phasen und Mute haben weiterhin Vorrang. Die
@@ -289,6 +322,12 @@ vorhandenen Nicht-Voice-Media-Player; optional kommt eine mobile Benachrichtigun
 dazu. Ein Skill kann später die Tool-Bedienung erklären, ersetzt aber weder
 Tool noch Scheduler. Snooze und lokale Stop-Wörter sind erst nach einer
 eigenständigen, vollständig Nicht-Voice-Alarmzustandsmaschine sinnvoll.
+   Voice-Pipeline. LED-Farbe, Helligkeit und Farbpresets verändern den Ring;
+   Bridge-Phasen und Mute haben weiterhin Vorrang.
+8. Timers/Alarm/Snooze sind absichtlich **nicht** enthalten: Die
+   Original-Packages verlangen `voice_assistant`-Trigger, HA-Voice-Events und
+   `timer_ringing`-Abhängigkeiten. Eine vollständig voice-freie Umsetzung ist
+   nicht vorhanden; es wurden keine Platzhalter-Stubs eingebaut.
 
 ## Konfiguration: Env-Variablen
 
@@ -308,11 +347,11 @@ Studio-Agenten.
 | `HOST` / `PORT` | nein | `0.0.0.0` / `8000` | Bind-Adresse im Container |
 | `BRIDGE_PORT` | nein | `8000` | Publishter Host-Port (Compose) |
 | `SATELLITE_SAMPLE_RATE` | nein | `16000` | Uplink-Rate (muss zur Firmware passen); Bridge resampelt nach 48 kHz |
-| `SATELLITE_DOWNLINK_SAMPLE_RATE` | nein | `24000` | Downlink-Rate; wird dem Satelliten in `session_start` angesagt |
+| `SATELLITE_DOWNLINK_SAMPLE_RATE` | nein | `24000` | Downlink-Rate; `session_start` prüft sie gegen `tts_sample_rate` der Firmware; eine Abweichung bricht die Session mit klarer Log-Meldung ab |
 | `SATELLITE_AUTH_TOKEN` | nein | leer | Shared Token; Satellit via `?token=` |
 | `FOLLOW_UP_TIMEOUT_MS` | nein | `8000` | Follow-up-Fenster (pro Session vom Satellit überschreibbar) |
 | `MAX_SESSION_DURATION_MS` | nein | `120000` | Hartes Session-Budget |
-| `BARGE_IN` | nein | `true` | `true` = `turn.allow_interruptions` des Agenten erben; `false` = pro Session abschalten |
+| `BARGE_IN` | nein | `false` | `true` = `turn.allow_interruptions` des Agenten erben und Transkript-Barge-in erlauben; `false` = Unterbrechungen sperren und Antwort-Audio nicht durch Transkripte kürzen. Eine vorhandene `.env` mit `BARGE_IN=true` explizit auf `false` umstellen. |
 | `LOG_LEVEL` | nein | `INFO` | `DEBUG`/`INFO`/`WARNING`/`ERROR`/`CRITICAL` — Groß-/Kleinschreibung egal |
 | `TURN_PORT` / `TURN_REALM` / `TURN_USER` / `TURN_PASSWORD` | nein | siehe `.env.example` | coturn (nur WebRTC-Roadmap, Profil `turn`) |
 
@@ -378,6 +417,16 @@ python3 -m venv .venv
 .venv/bin/python -u tests/smoke_inprocess.py     # Health, Auth, WS-Guard, Fehlerpfade
 ```
 
+**Firmware-Host-Tests** (mit `g++`, ohne ESPHome-Compile):
+
+```bash
+python3 firmware/tests/host/run.py --sanitize
+```
+
+Sie kompilieren die echte `va_bridge.cpp` gegen Host-Stubs und prüfen unter
+anderem Speaker-Restart, verlustfreies Audio-Requeue und die Sample-Rate-
+Prüfung. `--sanitize` aktiviert AddressSanitizer und UndefinedBehaviorSanitizer.
+
 **Firmware statisch prüfen**: YAML-Syntax, Package-Reihenfolge, eindeutige IDs,
 vorhandene referenzierte Hardware-IDs und das Fehlen verbotener
 Voice-/Timer-Aktionen werden gesondert geprüft. Das ist kein Firmware-Compile.
@@ -386,14 +435,18 @@ der Hardwaretest bleiben offene Abnahmeschritte.
 
 **End-to-End am Device**:
 
-1. Wake Word sagen → LED wechselt auf „listening“ (blau), Wake-Sound (optional).
+1. „Okay Nabu“ sagen → LED wechselt auf „listening“ (blau), Wake-Sound
+   (optional). Ein zweites „Okay Nabu“ während der Session wird ignoriert.
 2. Frage stellen → erste Antwort-Audio (Ziel `< 2 s` ab Turn-Ende); messbar im
    Bridge-Log: `metric turn_end_to_first_audio_ms=...` und
    `metric wake_to_first_audio_ms=...`.
-3. **Barge-in**: Während die Antwort läuft, weiter sprechen → die Session
-   (Turn-Konfiguration des Agenten) stoppt die Antwort serverseitig; die
-   Bridge sendet `barge_in` (Satellit leert die Puffer) und verwirft die
-   restlichen Audio-Chunks, bis der Agent wieder spricht.
+3. **Stop und Geräuschschutz**: „Stop“ bricht Pending und aktive Sessions über
+   `va_bridge.stop` ab. Bei `barge_in: "false"` und `BARGE_IN=false` werden
+   während `speaking` keine Mikrofon-Chunks an die Bridge gesendet; Transkripte
+   lösen weder `barge_in` noch das Verwerfen von Antwort-Chunks aus. Zum
+   Vergleich kann Barge-in auf beiden Seiten ausdrücklich aktiviert werden:
+   Dann stoppt ein User-Transkript die Antwort serverseitig, die Bridge sendet
+   `barge_in` und verwirft restliche Chunks bis zur nächsten Sprechphase.
 4. **Gesprächsende**: Nach `follow_up_timeout_ms` ohne neue Sprache
    Closing-Log `metric session_end reason=follow_up_timeout ...`; WebSocket
    und Voice-Agents-Session sind geschlossen (Session in der Studio-Session-
@@ -415,23 +468,26 @@ Entitäten ergänzt.
 
 | Richtung | Typ | Inhalt |
 |---|---|---|
-| Satellit → Bridge | binary | PCM16LE mono, 16 kHz (Mikrofon-Uplink, kontinuierlich während der Session) |
+| Satellit → Bridge | binary | PCM16LE mono, 16 kHz; bei `barge_in=false` während `speaking` gesperrt und Puffer geleert |
 | Satellit → Bridge | text | `{"type":"hello","follow_up_timeout_ms":N}` einmal pro Session; `{"type":"bye"}` bei lokalem Stop |
 | Bridge → Satellit | binary | Agenten-Audio PCM16LE mono, Rate aus `session_start` (Streaming Playback: sofort abspielen); nur während der Sprech-Phasen |
 | Bridge → Satellit | text | `session_start`, `phase` (listening/thinking/speaking/idle/error), `barge_in`, `end` (reason), `error` |
 
-Session-Lifecycle: Wake Word → Satellit öffnet WS → Bridge startet eine
-**Voice-Agents-Session** (`client.audio.sessions.init(agent_id=...,
-audio_interface=...)` mit Custom Audio Interface) → Audio fließt
-(Satellit-PCM wird auf das 48-kHz-SDK-Format resampelt, Agenten-Audio
-zurück auf die Downlink-Rate) → `agent_state_changed`-Events treiben die
-LED-Phasen (listening/thinking/speaking) → Agenten-Audio wird nur während
-"speaking" weitergereicht. Barge-in: User-Transkript während "speaking" →
-Bridge sendet `barge_in` und verwirft Chunks; die Unterbrechung selbst
-übernimmt die Turn-Konfiguration der Session (`turn.allow_interruptions`).
-Ende: Follow-up-Timeout, Max-Dauer, `bye`/Disconnect, agent-seitiges
-Session-Ende oder fataler Fehler → `close()` in `finally` beendet die
-Session serverseitig und alle Tasks (keine Zombie-Sessions).
+Session-Lifecycle: Start-Wake-Word im Idle → Satellit öffnet WS und schaltet
+auf das Stop-Modell → Bridge startet eine **Voice-Agents-Session**
+(`client.audio.sessions.init(agent_id=..., audio_interface=...)` mit Custom
+Audio Interface) → Audio fließt (Satellit-PCM wird auf das 48-kHz-SDK-Format
+resampelt, Agenten-Audio zurück auf die Downlink-Rate) →
+`agent_state_changed`-Events treiben die LED-Phasen
+(listening/thinking/speaking) → Agenten-Audio wird nur während "speaking"
+weitergereicht. Nur bei aktiviertem Barge-in führt ein User-Transkript während
+"speaking" zu `barge_in` und verworfenen Chunks; die Unterbrechung selbst
+übernimmt dann die Turn-Konfiguration (`turn.allow_interruptions`). Bei
+`BARGE_IN=false` setzt die Bridge diese Option explizit auf `false` und der
+Transcript-Handler löst keinen Playback-Abbruch aus. „Stop“ oder der HA-Button
+enden über `bye`; Follow-up-Timeout, Max-Dauer, Disconnect, agent-seitiges
+Session-Ende oder ein fataler Fehler verwenden denselben Cleanup. `close()`
+beendet die Session serverseitig und alle Tasks (keine Zombie-Sessions).
 
 ## Roadmap: WebRTC-Transport
 
