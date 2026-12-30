@@ -59,3 +59,8 @@ script:
             switch.is_on: beam_lock_enabled
           then:
             - lambda: id(respeaker).lock_beam();
+      - lambda: |-
+          const float degrees = id(respeaker).get_azimuth_degrees();
+          if (!std::isnan(degrees)) {
+            id(voice_direction).publish_state(degrees);
+          }

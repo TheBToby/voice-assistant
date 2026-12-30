@@ -1,0 +1,8 @@
+interval:
+  - id: !remove led_animation_interval
+
+script:
+  - id: !remove control_leds
+  - id: !remove update_timer_tick_effect
+  - id: !remove control_leds_timer_ringing
+  - id: !remove control_leds_timer_ticking
