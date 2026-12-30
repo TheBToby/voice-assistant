@@ -158,12 +158,11 @@ Die Firmware wird ausschließlich im **HA ESPHome Device Builder** kompiliert;
 es ist kein lokaler ESPHome-CLI-Build erforderlich. Die Packages und die
 externe `va_bridge`-Komponente lädt der Builder zur Compile-Zeit von GitHub.
 
-1. **Quellstand veröffentlichen**: Pushe den gewünschten Stand nach GitHub.
-   Trage in `firmware/xvf3800-bridge.yaml` bei `voice_assistant_repo` die URL
-   deines Repositories ein. Für diesen Änderungsstand ist
-   `voice_assistant_ref: vibe/respeaker-reference-9003cb` geeignet; nach einem
-   Merge kann `main` verwendet werden. Die Quelle für `va_bridge` bleibt
-   ausdrücklich `path: firmware/components`.
+1. **Quellstand veröffentlichen**: Committe und pushe den gewünschten Stand
+   direkt auf `main`. Trage in `firmware/xvf3800-bridge.yaml` bei
+   `voice_assistant_repo` die URL deines Repositories ein und verwende
+   `voice_assistant_ref: main`. Die Quelle für `va_bridge` bleibt ausdrücklich
+   `path: firmware/components`.
 2. **Device anlegen**: Im HA ESPHome Device Builder ein neues Device anlegen
    und den kompletten Inhalt von `firmware/xvf3800-bridge.yaml` einfügen.
    Voraussetzung ist **ESPHome 2026.12 oder neuer**.
@@ -282,7 +281,7 @@ bleiben dagegen direkt in `firmware/xvf3800-bridge.yaml` editierbar.
    Voice-Pipeline. LED-Farbe, Helligkeit, Effekte und Farbpresets verändern
    den Ring; Bridge-Phasen und Mute haben weiterhin Vorrang. Die
    Volume-Anzeige erscheint nach einer Lautstärkeänderung kurzzeitig.
-7. Timers/Alarm/Snooze sind absichtlich **nicht** in der Firmware enthalten:
+8. Timers/Alarm/Snooze sind absichtlich **nicht** in der Firmware enthalten:
    Die Original-Packages verlangen `voice_assistant`-Trigger, HA-Voice-Events
    und `timer_ringing`-Abhängigkeiten. Es wurden keine Platzhalter-Stubs
    eingebaut. Die empfohlene externe Umsetzung ist unter
@@ -302,9 +301,11 @@ vibe --agent voice-assistant
 ```
 
 Den projektbezogenen Trust-Dialog für den Repository-Ordner bestätigen. Änderungen
-an den Projektvorgaben gehören ausschließlich in `AGENTS.md`. Die Vibe-Doku
-beschreibt [Custom Agents](https://docs.mistral.ai/vibe/code/cli/agents) und
-die [Konfiguration](https://docs.mistral.ai/vibe/code/cli/configuration).
+an den Projektvorgaben gehören ausschließlich in `AGENTS.md`. Neue Änderungen
+werden fokussiert direkt auf `main` committed und gepusht; es werden keine neuen
+PRs erstellt. Die Vibe-Doku beschreibt
+[Custom Agents](https://docs.mistral.ai/vibe/code/cli/agents) und die
+[Konfiguration](https://docs.mistral.ai/vibe/code/cli/configuration).
 
 ## Timer und Alarm
 
@@ -322,12 +323,6 @@ vorhandenen Nicht-Voice-Media-Player; optional kommt eine mobile Benachrichtigun
 dazu. Ein Skill kann später die Tool-Bedienung erklären, ersetzt aber weder
 Tool noch Scheduler. Snooze und lokale Stop-Wörter sind erst nach einer
 eigenständigen, vollständig Nicht-Voice-Alarmzustandsmaschine sinnvoll.
-   Voice-Pipeline. LED-Farbe, Helligkeit und Farbpresets verändern den Ring;
-   Bridge-Phasen und Mute haben weiterhin Vorrang.
-8. Timers/Alarm/Snooze sind absichtlich **nicht** enthalten: Die
-   Original-Packages verlangen `voice_assistant`-Trigger, HA-Voice-Events und
-   `timer_ringing`-Abhängigkeiten. Eine vollständig voice-freie Umsetzung ist
-   nicht vorhanden; es wurden keine Platzhalter-Stubs eingebaut.
 
 ## Konfiguration: Env-Variablen
 
@@ -516,7 +511,8 @@ erweitert werden.
   der Preis.
 - **SDK-Audioformat ist 48 kHz** (Voice-Agents-Session, beidseitig): Die
   Bridge resampelt 16 kHz → 48 kHz (Uplink) und 48 kHz → 24 kHz (Downlink)
-  mit linearer Interpolation. Die Satelliten-Seite bleibt unverändert.
+  mit linearer Interpolation. Der Satellit empfängt die konfigurierte
+  Downlink-Rate und resampelt sie für die Mixer-Kette auf 48 kHz.
 - **Downlink nur während "speaking"**: Der SDK-Mixer emitiert kontinuierlich
   20-ms-Blöcke (inkl. Rauschboden); die Bridge reicht nur Blöcke während der
   Sprech-Phase weiter und verwirft nach Barge-in — sonst würde Dauer-Stille
@@ -541,11 +537,12 @@ erweitert werden.
   synthetischer Test-Sprache die Sprache falsch raten (im E2E-Test Deutsch →
   Russisch/Englisch transkribiert). Für Deutsch im Studio-Agenten
   `stt.language: "de"` setzen.
-- **Getestet**: Server-Pytest und In-Process-Smoke-Test sowie die
-  ESPHome-2026.12-`config`-Validierung und `compile --only-generate` der
-  zusammengeführten Firmware (beides ohne Compiler/Firmware-Build). Die
-  gemergte Konfiguration enthält keine Timer-IDs, keine
-  `voice_assistant:`-Komponente und genau einen LED-Dispatcher. Zuvor wurde
+- **Getestet auf `main`**: 24 Server-Pytest-Tests, der In-Process-Smoke-Test
+  und die Firmware-Host-Tests mit ASan/UBSan bestehen. ESPHome 2026.12.3
+  validiert die Konfiguration und erzeugt mit `compile --only-generate` den
+  C++-Quelltext (jeweils ohne Firmware-Compile). Die Konfiguration enthält
+  keine Timer-IDs, keine `voice_assistant:`-Komponente und genau einen
+  LED-Dispatcher. Zuvor wurde
   die Bridge außerdem gegen einen echten Studio-Agenten getestet
   (Session-Init, Connect, Sprach-Uplink → Transkript → Agenten-Antwort
   als Downlink-Audio, Phasen-Folge listening/thinking/speaking/listening und

@@ -70,6 +70,11 @@ Diese Datei ist die kanonische Projektvorgabe für Coding Agents. Sie gilt für 
 - Statische Prüfungen müssen YAML, Package-Reihenfolge, IDs und das Fehlen verbotener Voice-/Timer-Komponenten abdecken.
 - Nicht ausgeführte Firmware-Compiles und Hardwaretests ausdrücklich als offen kennzeichnen.
 
+## Git und Delivery
+
+- Neue Änderungen fokussiert direkt auf `main` committen und pushen; keine neuen PRs oder `vibe/`-Task-Branches erstellen.
+- Vor dem Commit Diff und Secrets prüfen, relevante Tests ausführen und nicht ausgeführte Builder-/Hardwaretests ausdrücklich offen benennen.
+
 ## Mistral Vibe
 
 - Vibe lädt `AGENTS.md` für vertrauenswürdige Projektordner automatisch in den Systemprompt. Der alternative Agent wird mit `vibe --agent voice-assistant` gestartet; `.vibe/agents/voice-assistant.toml` verweist auf diese Datei und behält mit `system_prompt_id = "cli"` den Standardprompt bei.
