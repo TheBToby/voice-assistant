@@ -257,8 +257,10 @@ bleiben dagegen direkt in `firmware/xvf3800-bridge.yaml` editierbar.
    `packages/xvf3800/hardware.yaml`; die Bridge-Entitäten aus
    `firmware/packages/bridge.yaml`.
 3. Es darf **kein** HA-Voice-Assistant-/Assist-Pipeline-Eintrag und keine
-   `voice_assistant:`-Komponente am Satelliten geben. Die globale Variable
-   `voice_assistant_phase` dient ausschließlich der lokalen LED-Anzeige.
+   `voice_assistant:`-Komponente am Satelliten geben. `voice_assistant_phase`
+   beschreibt die Bridge-Conversation und die lokale LED-Anzeige;
+   API-Connect/Disconnect überschreibt sie nicht. Wake Word und Mistral-Bridge
+   funktionieren auch ohne HA-API.
 4. „Okay Nabu“ sagen: Im ESPHome-Log müssen `starting session` und danach
    `websocket connected` erscheinen. Die Bridge öffnet erst jetzt die
    WebSocket-Verbindung; vor der Erkennung findet kein Audio-Streaming statt.
@@ -278,9 +280,12 @@ bleiben dagegen direkt in `firmware/xvf3800-bridge.yaml` editierbar.
    conversation** muss denselben lokalen Stop-Pfad auslösen.
 7. Media und LEDs getrennt testen: Eine Announcement-/Media-Wiedergabe und
    Sendspin-Pairing (mDNS + TCP `8928`, Pairing-Code) funktionieren ohne
-   Voice-Pipeline. LED-Farbe, Helligkeit, Effekte und Farbpresets verändern
-   den Ring; Bridge-Phasen und Mute haben weiterhin Vorrang. Die
-   Volume-Anzeige erscheint nach einer Lautstärkeänderung kurzzeitig.
+   Voice-Pipeline. Im Idle müssen LED Ring Ein/Aus, Farbe, Helligkeit, Effekte
+   und Farbpresets den Ring verändern; Bridge-Phasen und Mute haben weiterhin
+   Vorrang. Die Volume-Anzeige erscheint nach einer Lautstärkeänderung
+   kurzzeitig. Das Trennen der ESPHome-Protokoll-/HA-API-Verbindung darf Wake
+   Word, Bridge und LED-Zustand nicht verändern. Nach einem Reconnect zeigen
+   die HA-Diagnoseentitäten den tatsächlichen Bridge-Status.
 8. Timers/Alarm/Snooze sind absichtlich **nicht** in der Firmware enthalten:
    Die Original-Packages verlangen `voice_assistant`-Trigger, HA-Voice-Events
    und `timer_ringing`-Abhängigkeiten. Es wurden keine Platzhalter-Stubs
@@ -420,9 +425,9 @@ python3 firmware/tests/host/run.py --sanitize
 
 Sie kompilieren die echte `va_bridge.cpp` gegen Host-Stubs und prüfen unter
 anderem Speaker-Restart, verlustfreies Audio-Requeue, die Sample-Rate-Prüfung,
-aufgeschobenen WebSocket-Cleanup und den Reconnect nach einem anfänglichen
-Verbindungsfehler. `--sanitize` aktiviert AddressSanitizer und
-UndefinedBehaviorSanitizer.
+aufgeschobenen WebSocket-Cleanup, den Reconnect nach einem anfänglichen
+Verbindungsfehler und das Ignorieren veralteter Client-Events.
+`--sanitize` aktiviert AddressSanitizer und UndefinedBehaviorSanitizer.
 
 **Firmware statisch prüfen**: YAML-Syntax, Package-Reihenfolge, eindeutige IDs,
 vorhandene referenzierte Hardware-IDs und das Fehlen verbotener
@@ -454,9 +459,10 @@ der Hardwaretest bleiben offene Abnahmeschritte.
 6. **Stability**: Ist die Bridge beim Wake Word nicht erreichbar, muss der
    Satellit `websocket disconnected` und `reconnecting in ... ms` protokollieren,
    den pending Verbindungsaufbau mit Exponential-Backoff wiederholen und dabei
-   nicht abstürzen. Nach fünf erfolglosen Wiederholungen erscheint der
-   Fehlerzustand. Auch eine aufgebaute Session wird nach Verbindungsverlust mit
-   Backoff neu gestartet; lokaler Stop und bridge-seitiges `end` lösen dagegen
+   nicht abstürzen. Die Bridge Phase zeigt währenddessen `connecting`; nach
+   fünf erfolglosen Wiederholungen erscheint der Fehlerzustand. Auch eine
+   aufgebaute Session wird nach Verbindungsverlust mit Backoff neu gestartet;
+   lokaler Stop und bridge-seitiges `end` lösen dagegen
    keinen Reconnect aus. WiFi aus → LED Fehlerzustand (rot blinkend); WiFi an →
    automatischer Reconnect ohne Crash.
 
@@ -515,6 +521,9 @@ erweitert werden.
 - **Transport ist WebSocket (PCM16), nicht WebRTC** — siehe Roadmap. Im Heimnetz
   latenztechnisch vertretbar; TCP Head-of-Line-Blocking bei Paketverlust ist
   der Preis.
+- **HA-API nur für Nicht-Voice**: Wake Word und Mistral-Bridge benötigen keine
+  HA-API. WiFi- und Bridge-Zustand steuern Bereitschaft und LEDs;
+  API-Client-Events verändern die Conversation-Phase nicht.
 - **SDK-Audioformat ist 48 kHz** (Voice-Agents-Session, beidseitig): Die
   Bridge resampelt 16 kHz → 48 kHz (Uplink) und 48 kHz → 24 kHz (Downlink)
   mit linearer Interpolation. Der Satellit empfängt die konfigurierte
@@ -583,7 +592,7 @@ erweitert werden.
     ├── xvf3800-bridge.yaml      # Geräte-YAML und editierbare Standardkomponenten
     ├── secrets.yaml.example
     ├── packages/
-    │   ├── bridge-base.yaml     # externe Komponenten, API-Bereitschaft, Media
+    │   ├── bridge-base.yaml     # externe Komponenten, WiFi/API-Events, Media
     │   ├── bridge-hardware.yaml # Bridge-Mixer-Eingang und Resampler
     │   ├── leds-remove.yaml     # Timer-/Original-LED-Dispatcher entfernen
     │   ├── leds-bridge.yaml     # voice-/timerfreie LED-Dispatcher

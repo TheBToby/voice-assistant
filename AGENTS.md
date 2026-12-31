@@ -14,7 +14,7 @@ Diese Datei ist die kanonische Projektvorgabe für Coding Agents. Sie gilt für 
 - Die Bridge ist ein reines Audio-Relay: kein eigenes STT/TTS, keine Bot-Logik und kein VAD. STT, Turn-Detection, LLM, TTS und Tools kommen vollständig aus der Mistral-Voice-Agents-Session.
 - Die Session nutzt ein Custom Audio Interface mit PCM16 mono und 48 kHz in beide Richtungen. Die Bridge resampelt 16 kHz Uplink → 48 kHz und 48 kHz Agent-Audio → konfigurierbaren Downlink, standardmäßig 24 kHz.
 - Kein Pipecat im Server oder in der Firmware. Keine MCP-Funktionalität im Server oder in der Firmware; Tools/MCP liegen ausschließlich am Mistral Studio Agent.
-- Die native HA-API ist nur für Nicht-Voice-Funktionen erlaubt: Geräteverwaltung, Sensoren, Schalter, Parameter, Diagnose, Media Player und LED-Steuerung.
+- Die native HA-API ist nur für Nicht-Voice-Funktionen erlaubt: Geräteverwaltung, Sensoren, Schalter, Parameter, Diagnose, Media Player und LED-Steuerung. Wake Word und Mistral-Bridge müssen auch ohne HA-API funktionieren.
 - Verboten sind `voice_assistant:`-Komponenten und -Trigger, `voice_assistant.start/stop`, HA-Assist-Fallback, HA-STT/TTS/Intent-Verarbeitung, Audio-Streaming zu HA und voice-bezogene HA-Events. Die globale Variable `voice_assistant_phase` sowie historische Script-IDs dürfen weiterhin die lokale LED-Zustandsmaschine steuern.
 - Der Wake Word startet ausschließlich `va_bridge.start`. Vor der Erkennung findet kein Audio-Streaming statt. Eine WebSocket-Verbindung entspricht einer Conversation.
 - Wake-Word-, Stop- und Barge-in-Logik nicht im Rahmen fremder Tasks umbauen. Bestehende funktionierende Transporte und Session-Fixes nicht zurückbauen.
@@ -38,7 +38,7 @@ Diese Datei ist die kanonische Projektvorgabe für Coding Agents. Sie gilt für 
 - Sinnvolle Bridge-Entitäten sind „Mistral Bridge connected“, „Mistral Bridge phase“ und „Stop Mistral conversation“.
 - Beam Lock, Wake-Word-Sensitivität, Media Player/Sendspin sowie LED Ring Light, Effekte und Farbpresets sind Nicht-Voice-Funktionen und dürfen verwendet werden, wenn alle Abhängigkeiten aufgelöst sind.
 - Media-Automationen müssen an den Bridge-Zustand gekoppelt bleiben, niemals an `voice_assistant.is_running` oder `timer_ringing`.
-- Die API-Bereitschaft wird über API-Connect/Disconnect gesetzt: `init_in_progress` und `voice_assistant_phase` sauber setzen, LEDs aktualisieren und microWakeWord starten — niemals `voice_assistant.start`.
+- Die HA-API ist nicht für die Voice-Bereitschaft erforderlich. WiFi- und Bridge-Zustand steuern `init_in_progress`, `voice_assistant_phase`, LEDs und microWakeWord; API-Client-Connect/Disconnect darf diese Voice-Zustände nicht überschreiben — niemals `voice_assistant.start`.
 
 ## Timer, Alarm und Snooze
 
@@ -66,7 +66,7 @@ Diese Datei ist die kanonische Projektvorgabe für Coding Agents. Sie gilt für 
 
 - Bei Unsicherheit zuerst die Mistral-Voice-Agents-Doku, ESPHome-Doku und das einheitliche ReSpeaker-Repository konsultieren; Fundstelle nennen, nicht raten.
 - Bestehende funktionierende Teile nicht neu bauen; Änderungen als Differenz zum Ist-Stand beschreiben.
-- Abnahme: HA-Device mit vorgesehenen Nicht-Voice-Entitäten online, keine HA-Voice-Pipeline, Wake Word erzeugt `starting session` und `websocket connected`, Audio läuft ausschließlich über die Bridge zum Mistral Agent, LED- und Diagnosefunktionen ohne doppelte IDs.
+- Abnahme: HA-Device mit vorgesehenen Nicht-Voice-Entitäten online, keine HA-Voice-Pipeline, Wake Word erzeugt `starting session` und `websocket connected`, Audio läuft ausschließlich über die Bridge zum Mistral Agent, LED- und Diagnosefunktionen ohne doppelte IDs. Wake Word, Bridge-Status und LED-Steuerung müssen auch bei getrennter HA-API korrekt bleiben.
 - Statische Prüfungen müssen YAML, Package-Reihenfolge, IDs und das Fehlen verbotener Voice-/Timer-Komponenten abdecken.
 - Nicht ausgeführte Firmware-Compiles und Hardwaretests ausdrücklich als offen kennzeichnen.
 

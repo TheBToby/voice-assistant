@@ -50,7 +50,11 @@ va_bridge:
   on_end:
     - lambda: |-
         id(respeaker).unlock_beam();
-        id(voice_assistant_phase) = ${voice_assist_idle_phase_id};
+        if (id(bridge_va).is_session_active()) {
+          id(voice_assistant_phase) = ${voice_assist_not_ready_phase_id};
+        } else {
+          id(voice_assistant_phase) = ${voice_assist_idle_phase_id};
+        }
     - mixer_speaker.apply_ducking:
         id: media_mixing_input
         decibel_reduction: 0
@@ -103,12 +107,16 @@ text_sensor:
     update_interval: 1s
     lambda: |-
       int p = id(voice_assistant_phase);
+      if (p == ${voice_assist_error_phase_id}) return std::string("error");
+      if (!id(bridge_va).is_connected()) {
+        if (id(bridge_va).is_session_active()) return std::string("connecting");
+        return std::string("not_ready");
+      }
       if (p == ${voice_assist_idle_phase_id}) return std::string("idle");
       if (p == ${voice_assist_waiting_for_command_phase_id}) return std::string("waiting");
       if (p == ${voice_assist_listening_for_command_phase_id}) return std::string("listening");
       if (p == ${voice_assist_thinking_phase_id}) return std::string("thinking");
       if (p == ${voice_assist_replying_phase_id}) return std::string("speaking");
-      if (p == ${voice_assist_error_phase_id}) return std::string("error");
       return std::string("not_ready");
 
 sensor:
@@ -189,7 +197,7 @@ script:
     then:
       - if:
           condition:
-            lambda: return id(api_id).is_connected() && !id(init_in_progress);
+            lambda: return id(wifi_id).is_connected() && !id(init_in_progress);
           then:
             - if:
                 condition:

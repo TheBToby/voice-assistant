@@ -116,7 +116,7 @@ script:
             set_color(0x14C8FA);
             speed = id(wifi_id).is_connected() ? 20.0f : 4.0f;
             brightness = id(wifi_id).is_connected() ? 1.0f : 0.6f;
-          } else if (!id(wifi_id).is_connected() || !id(api_id).is_connected()) {
+          } else if (!id(wifi_id).is_connected()) {
             effect = "twinkle";
             set_color(${led_color_error});
             speed = 10.0f;

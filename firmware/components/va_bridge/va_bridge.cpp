@@ -304,6 +304,11 @@ void VaBridge::schedule_reconnect_() {
 
 void VaBridge::on_ws_event(int32_t event_id, void *event_data) {
   auto *data = static_cast<esp_websocket_event_data_t *>(event_data);
+  if (data != nullptr && data->client != nullptr &&
+      data->client != static_cast<esp_websocket_client_handle_t>(this->ws_handle_)) {
+    ESP_LOGD(TAG, "ignored event from stale websocket client");
+    return;
+  }
   switch (event_id) {
     case WEBSOCKET_EVENT_CONNECTED: {
       ESP_LOGI(TAG, "websocket connected");

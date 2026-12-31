@@ -46,7 +46,9 @@ class TestBridge final : public VaBridge {
   void use_speaker(FakeSpeaker *speaker) { this->speaker_ = speaker; }
   void set_streaming(bool value) { this->streaming_ = value; }
   void set_start_pending(bool value) { this->start_pending_ = value; }
+  void set_ws_connected(bool value) { this->ws_connected_ = value; }
   void set_ws_handle(void *handle) { this->ws_handle_ = handle; }
+  void *ws_handle() const { return this->ws_handle_; }
   void set_head(size_t value) { this->audio_head_ = value; }
   size_t head() const { return this->audio_head_; }
   size_t fill() const { return this->audio_fill_; }
@@ -169,8 +171,10 @@ static void test_disconnect_defers_cleanup_and_retries_pending() {
   TestBridge bridge;
   bridge.set_ws_handle(reinterpret_cast<void *>(0x1));
   bridge.set_start_pending(true);
+  esp_websocket_event_data_t event{};
+  event.client = reinterpret_cast<esp_websocket_client_handle_t>(0x1);
   fake_ws_event_active = true;
-  bridge.on_ws_event(WEBSOCKET_EVENT_DISCONNECTED, nullptr);
+  bridge.on_ws_event(WEBSOCKET_EVENT_DISCONNECTED, &event);
   fake_ws_event_active = false;
   require(fake_ws_cleanup_violations == 0, "disconnect cleaned up the client inside its event callback");
   require(fake_ws_stop_calls == 0 && fake_ws_destroy_calls == 0, "disconnect did not defer client cleanup");
@@ -192,6 +196,7 @@ static void test_end_message_defers_cleanup() {
   std::string message = R"({"type":"end","reason":"done"})";
   esp_websocket_event_data_t event{WS_TRANSPORT_OPCODES_TEXT, message.size(), message.size(), 0,
                                    reinterpret_cast<uint8_t *>(message.data())};
+  event.client = reinterpret_cast<esp_websocket_client_handle_t>(0x1);
   fake_ws_event_active = true;
   bridge.on_ws_event(WEBSOCKET_EVENT_DATA, &event);
   fake_ws_event_active = false;
@@ -203,6 +208,25 @@ static void test_end_message_defers_cleanup() {
   fake_run_deferred();
   require(fake_ws_stop_calls == 1 && fake_ws_destroy_calls == 1, "deferred end cleanup did not run");
   require(fake_ws_cleanup_violations == 0, "deferred end cleanup ran in the websocket callback context");
+}
+
+static void test_stale_disconnect_is_ignored() {
+  fake_reset_scheduler();
+  fake_reset_ws();
+  TestBridge bridge;
+  auto *current_client = reinterpret_cast<void *>(0x2);
+  bridge.set_ws_handle(current_client);
+  bridge.set_ws_connected(true);
+  bridge.set_streaming(true);
+  esp_websocket_event_data_t event{};
+  event.client = reinterpret_cast<esp_websocket_client_handle_t>(0x1);
+  bridge.on_ws_event(WEBSOCKET_EVENT_DISCONNECTED, &event);
+  require(bridge.is_connected(), "stale client marked the current connection disconnected");
+  require(bridge.ws_handle() == current_client, "stale client replaced the current handle");
+  require(bridge.is_streaming(), "stale client stopped the current stream");
+  require(fake_ws_stop_calls == 0 && fake_ws_destroy_calls == 0, "stale client cleaned up the current connection");
+  require(fake_deferred_callbacks.empty(), "stale client queued cleanup for the current connection");
+  require(!fake_has_timeout("va_bridge_reconnect"), "stale client scheduled an unwanted reconnect");
 }
 
 static void test_connect_disables_internal_reconnect() {
@@ -223,6 +247,7 @@ int main() {
     test_first_byte_deadline_is_stable();
     test_disconnect_defers_cleanup_and_retries_pending();
     test_end_message_defers_cleanup();
+    test_stale_disconnect_is_ignored();
     test_connect_disables_internal_reconnect();
     std::cout << "va_bridge host tests passed (JSON, retry, session_start, flush, wrap, prebuffer, cleanup, reconnect)\n";
     return 0;

@@ -3,8 +3,8 @@
 #
 # The native Home Assistant API is used only for device entities and controls.
 # Conversation audio remains on va_bridge. This package declares the external
-# components, API readiness handlers, notification sounds, media sources and
-# the mute/wake sound switches.
+# components, WiFi/API connection handlers, notification sounds, media sources
+# and the mute/wake sound switches.
 # =============================================================================
 
 external_components:
@@ -28,19 +28,24 @@ external_components:
 
 api:
   on_client_connected:
+    - script.execute: apply_wake_word_sensitivity
+
+wifi:
+  on_connect:
     - lambda: |-
         id(init_in_progress) = false;
+        if (!id(bridge_va).is_session_active() &&
+            id(voice_assistant_phase) == ${voice_assist_not_ready_phase_id}) {
+          id(voice_assistant_phase) = ${voice_assist_idle_phase_id};
+        }
     - script.execute: apply_wake_word_sensitivity
     - script.execute: sync_wake_word_mode
-    - lambda: |-
-        id(voice_assistant_phase) = ${voice_assist_idle_phase_id};
     - script.execute: control_leds
-  on_client_disconnected:
+  on_disconnect:
     - lambda: |-
-        id(init_in_progress) = true;
         id(voice_assistant_phase) = ${voice_assist_not_ready_phase_id};
         id(respeaker).unlock_beam();
-    - micro_wake_word.stop:
+    - script.execute: sync_wake_word_mode
     - script.execute: control_leds
 
 audio_file:

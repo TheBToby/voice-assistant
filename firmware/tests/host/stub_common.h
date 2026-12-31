@@ -141,6 +141,7 @@ struct esp_websocket_event_data_t {
   size_t data_len;
   size_t payload_offset;
   uint8_t *data_ptr;
+  esp_websocket_client_handle_t client{nullptr};
 };
 static constexpr int WEBSOCKET_EVENT_ANY = 0;
 static constexpr int WEBSOCKET_EVENT_CONNECTED = 1;

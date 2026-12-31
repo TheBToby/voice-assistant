@@ -24,7 +24,7 @@ micro_wake_word:
               condition:
                 and:
                   - switch.is_off: mic_mute_switch
-                  - lambda: return id(api_id).is_connected() && !id(init_in_progress);
+                  - lambda: return id(wifi_id).is_connected() && !id(init_in_progress);
                   - lambda: return id(bridge_va).is_session_active();
               then:
                 - if:
@@ -44,13 +44,13 @@ micro_wake_word:
               else:
                 - logger.log:
                     level: INFO
-                    format: "Stop wake word ignored: no active session, microphone muted or API not ready"
+                    format: "Stop wake word ignored: no active session, microphone muted or WiFi not ready"
         else:
           - if:
               condition:
                 and:
                   - switch.is_off: mic_mute_switch
-                  - lambda: return id(api_id).is_connected() && !id(init_in_progress);
+                  - lambda: return id(wifi_id).is_connected() && !id(init_in_progress);
                   - lambda: return !id(bridge_va).is_session_active();
               then:
                 - if:
@@ -72,14 +72,17 @@ micro_wake_word:
                                 priority: true
                                 sound_file: "wake_word_triggered_sound"
                             - delay: 300ms
-                      - lambda: id(last_stop_ms) = 0;
+                      - lambda: |-
+                          id(last_stop_ms) = 0;
+                          id(voice_assistant_phase) = ${voice_assist_waiting_for_command_phase_id};
                       - va_bridge.start: bridge_va
                       - script.execute: sync_wake_word_mode
                       - script.execute: wake_word_start_hook
+                      - script.execute: control_leds
               else:
                 - logger.log:
                     level: INFO
-                    format: "Wake word ignored: session already active, microphone muted or API not ready"
+                    format: "Wake word ignored: session already active, microphone muted or WiFi not ready"
 
 script:
   - id: !extend wake_word_start_hook
