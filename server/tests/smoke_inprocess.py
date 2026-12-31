@@ -58,8 +58,7 @@ async def run_checks() -> list[str]:
     except Exception as exc:
         print("auth rejected as expected:", type(exc).__name__)
 
-    # With token: agent unreachable -> clear error + end, no session started.
-    async with websockets.connect(f"{base}/api/ws?token=smoke-token") as ws:
+    async def read_messages(ws):
         messages = []
         try:
             while True:
@@ -69,18 +68,41 @@ async def run_checks() -> list[str]:
                 )
         except websockets.exceptions.ConnectionClosed:
             pass
-        print("session messages:", messages)
+        return messages
+
+    def check_agent_unreachable(messages, label):
         dicts = [m for m in messages if isinstance(m, dict)]
         types = [m["type"] for m in dicts]
         if "error" not in types:
-            failures.append(f"no error message: {types}")
+            failures.append(f"{label}: no error message: {types}")
         if "end" not in types:
-            failures.append(f"no end message: {types}")
+            failures.append(f"{label}: no end message: {types}")
         else:
             end = next(m for m in dicts if m["type"] == "end")
-            print("end reason:", end["reason"])
+            print(label, "end reason:", end["reason"])
             if end["reason"] != "agent_unreachable":
-                failures.append(f"unexpected end reason: {end['reason']}")
+                failures.append(f"{label}: unexpected end reason: {end['reason']}")
+
+    async with websockets.connect(
+        f"{base}/api/ws",
+        additional_headers={"Authorization": "Bearer smoke-token"},
+    ) as ws:
+        messages = await read_messages(ws)
+    print("header session messages:", messages)
+    check_agent_unreachable(messages, "header")
+
+    async with websockets.connect(f"{base}/api/ws?token=smoke-token") as ws:
+        legacy_messages = await read_messages(ws)
+    check_agent_unreachable(legacy_messages, "legacy query")
+
+    try:
+        async with websockets.connect(
+            f"{base}/api/ws?token=smoke-token",
+            additional_headers={"Authorization": "Bearer wrong-token"},
+        ):
+            failures.append("auth: invalid header was accepted with a valid legacy query")
+    except Exception as exc:
+        print("invalid header rejected as expected:", type(exc).__name__)
 
     health = await fetch_health()
     print("health after session:", health)

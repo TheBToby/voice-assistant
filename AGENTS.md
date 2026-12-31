@@ -17,6 +17,7 @@ Diese Datei ist die kanonische Projektvorgabe für Coding Agents. Sie gilt für 
 - Die native HA-API ist nur für Nicht-Voice-Funktionen erlaubt: Geräteverwaltung, Sensoren, Schalter, Parameter, Diagnose, Media Player und LED-Steuerung. Wake Word und Mistral-Bridge müssen auch ohne HA-API funktionieren.
 - Verboten sind `voice_assistant:`-Komponenten und -Trigger, `voice_assistant.start/stop`, HA-Assist-Fallback, HA-STT/TTS/Intent-Verarbeitung, Audio-Streaming zu HA und voice-bezogene HA-Events. Die globale Variable `voice_assistant_phase` sowie historische Script-IDs dürfen weiterhin die lokale LED-Zustandsmaschine steuern.
 - Der Wake Word startet ausschließlich `va_bridge.start`. Vor der Erkennung findet kein Audio-Streaming statt. Eine WebSocket-Verbindung entspricht einer Conversation.
+- `tool_call_started`/`tool_call_ended` steuern die Session-Lebensdauer mit: Der Follow-up-Timer pausiert während aktiver Tool-/MCP-Aufrufe und startet erst bei `listening`/`idle` ohne aktive Tools erneut. `MAX_SESSION_DURATION_MS` bleibt als hartes Limit wirksam.
 - Wake-Word-, Stop- und Barge-in-Logik nicht im Rahmen fremder Tasks umbauen. Bestehende funktionierende Transporte und Session-Fixes nicht zurückbauen.
 - Durchgehendes Streaming und Streaming Playback haben Priorität; einen funktionierenden Transport nicht ohne ausdrücklichen Auftrag umbauen.
 
@@ -50,6 +51,7 @@ Diese Datei ist die kanonische Projektvorgabe für Coding Agents. Sie gilt für 
 
 - Server-Env-Vars gemäß `.env.example`: `MISTRAL_API_KEY`, `MISTRAL_AGENT_ID`, optional `MISTRAL_VOICE_ID`, optional `MISTRAL_AGENT_VERSION`, Host/Port, Timeouts und Log-Level.
 - Firmware-Secrets lokal in `secrets.yaml`: WiFi, OTA-Passwort, `bridge_token` und `api_key`. Niemals echte Secrets committen.
+- Die Satelliten-Authentifizierung erfolgt über `Authorization: Bearer <bridge_token>`, nicht über die WebSocket-URL. Legacy-Query-Token sind nur für die Migration zugelassen; Query- und Bearer-Werte müssen in Logs redigiert werden.
 - Python 3.12; Installation immer mit `python3 -m pip install ...` in venv oder Docker.
 - Serverstart: `docker compose up`; Healthcheck `/health` inklusive `agent_reachable`.
 - Manueller Smoke-Test: `scripts/verify_voice_agent.py`.

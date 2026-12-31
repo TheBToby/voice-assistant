@@ -21,6 +21,7 @@ from mistralai.client import Mistral
 
 from . import protocol
 from .config import get_settings
+from .log_filters import install_log_filters
 from .session import VoiceSession
 
 log = logging.getLogger("bridge")
@@ -43,6 +44,7 @@ async def lifespan(app: FastAPI):
         level=getattr(logging, settings.log_level.upper(), logging.INFO),
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
+    install_log_filters()
     log.info("bridge starting (agent_id=%s)", settings.mistral_agent_id)
     try:
         agent = await mistral_client.audio.agents.get_async(
@@ -98,10 +100,18 @@ async def root() -> dict:
     }
 
 
+def _satellite_token(ws: WebSocket) -> str:
+    authorization = ws.headers.get("authorization")
+    if authorization is not None:
+        scheme, _, token = authorization.partition(" ")
+        return token if scheme.lower() == "bearer" else ""
+    return ws.query_params.get("token", "")
+
+
 @app.websocket("/api/ws")
-async def satellite_ws(ws: WebSocket, token: str = "") -> None:
+async def satellite_ws(ws: WebSocket) -> None:
     if settings.satellite_auth_token:
-        if not secrets.compare_digest(token, settings.satellite_auth_token):
+        if not secrets.compare_digest(_satellite_token(ws), settings.satellite_auth_token):
             await ws.close(code=4401, reason="unauthorized")
             return
     await ws.accept()
@@ -121,8 +131,13 @@ async def satellite_ws(ws: WebSocket, token: str = "") -> None:
     active_sessions.add(session)
     try:
         await session.run()
-    except WebSocketDisconnect:
-        pass
+    except WebSocketDisconnect as exc:
+        log.info(
+            "session %s: satellite websocket closed (code=%s reason=%r)",
+            session.session_id,
+            exc.code,
+            exc.reason,
+        )
     except Exception:
         log.exception("session %s crashed", session.session_id)
     finally:

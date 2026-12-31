@@ -90,5 +90,6 @@ networks:
 #       reverse_proxy bridge:8000
 #   }
 #
-# The satellite then uses wss://voice.example.com/api/ws?token=...
+# The satellite then uses wss://voice.example.com/api/ws and sends the token
+# in the Authorization: Bearer header.
 # ---------------------------------------------------------------------------

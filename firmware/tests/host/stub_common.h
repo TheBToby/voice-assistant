@@ -129,6 +129,7 @@ using esp_event_base_t = const char *;
 using esp_websocket_client_handle_t = void *;
 struct esp_websocket_client_config_t {
   const char *uri;
+  const char *headers;
   int buffer_size;
   int task_stack;
   int reconnect_timeout_ms;
@@ -156,15 +157,21 @@ inline int fake_ws_stop_calls = 0;
 inline int fake_ws_destroy_calls = 0;
 inline int fake_ws_cleanup_violations = 0;
 inline esp_websocket_client_config_t fake_ws_last_config{};
+inline std::string fake_ws_last_uri;
+inline std::string fake_ws_last_headers;
 inline void fake_reset_ws() {
   fake_ws_event_active = false;
   fake_ws_stop_calls = 0;
   fake_ws_destroy_calls = 0;
   fake_ws_cleanup_violations = 0;
   fake_ws_last_config = {};
+  fake_ws_last_uri.clear();
+  fake_ws_last_headers.clear();
 }
 inline esp_websocket_client_handle_t esp_websocket_client_init(const esp_websocket_client_config_t *config) {
   fake_ws_last_config = *config;
+  fake_ws_last_uri = config->uri != nullptr ? config->uri : "";
+  fake_ws_last_headers = config->headers != nullptr ? config->headers : "";
   return reinterpret_cast<esp_websocket_client_handle_t>(0x1);
 }
 inline int esp_websocket_register_events(esp_websocket_client_handle_t, int, WebSocketEventHandler, void *) { return 0; }

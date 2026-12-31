@@ -38,13 +38,14 @@ class Settings(BaseSettings):
     # `session_start` so its resampler can be configured. The SDK emits 48 kHz;
     # the bridge resamples to this rate.
     satellite_downlink_sample_rate: int = 24000
-    # Optional shared token; the satellite passes it as ?token= on the WS URL.
+    # Optional shared token sent as "Authorization: Bearer <token>".
+    # Legacy query tokens are accepted during migration and redacted in logs.
     # Empty disables authentication (trusted LAN).
     satellite_auth_token: str = ""
 
     # --- Session behaviour ---------------------------------------------------
     # Conversation closes when no new turn starts within this window after the
-    # assistant finished speaking (follow-up listening window).
+    # final response. Active tool calls pause the follow-up timer.
     follow_up_timeout_ms: int = 8000
     # Hard budget for one conversation, independent of activity.
     max_session_duration_ms: int = 120000

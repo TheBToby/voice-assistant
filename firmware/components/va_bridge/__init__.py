@@ -9,8 +9,9 @@ Protocol (see server/app/protocol.py):
            which session_start verifies
            text  session_start / phase / barge_in / end / error
 
-No Home Assistant API dependency: this component is a plain ESPHome component
-and talks only to the bridge URL.
+Authentication uses the Authorization: Bearer header, keeping the token out of
+the WebSocket URL. No Home Assistant API dependency: this component is a plain
+ESPHome component and talks only to the bridge URL.
 """
 
 import esphome.codegen as cg

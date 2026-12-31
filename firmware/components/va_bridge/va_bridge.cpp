@@ -241,12 +241,14 @@ void VaBridge::connect_() {
     return;
   }
   std::string uri = this->url_;
+  std::string authorization;
   if (!this->token_.empty()) {
-    uri += (uri.find('?') == std::string::npos ? "?token=" : "&token=") + this->token_;
+    authorization = "Authorization: Bearer " + this->token_ + "\r\n";
   }
 
   esp_websocket_client_config_t cfg = {};
   cfg.uri = uri.c_str();
+  cfg.headers = authorization.empty() ? nullptr : authorization.c_str();
   cfg.buffer_size = 2048;
   cfg.task_stack = 6144;
   cfg.disable_auto_reconnect = true;

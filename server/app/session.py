@@ -19,8 +19,9 @@ again. When disabled, interruptions are forced off and transcripts cannot
 flush or truncate the reply. No own VAD/interrupt handling.
 
 Lifecycle: init() -> register handlers -> connect() -> wait()/done -> close()
-in finally. The session ends on follow-up timeout, max duration, satellite
-bye/disconnect, agent-side session end or a fatal agent error; every path
+in finally. The session ends on follow-up timeout (paused during active tool
+calls), max duration, satellite bye/disconnect, agent-side session end or a
+fatal agent error; every path
 closes the Voice Agents session (it disappears from the Studio session
 overview) and all tasks.
 """
@@ -81,6 +82,8 @@ class VoiceSession:
 
         self._speaking = False
         self._interrupted = False
+        self._active_tool_calls: set[str] = set()
+        self._agent_state = "listening"
 
         self._t0 = 0.0
         self._turn_end_time: float | None = None
@@ -160,6 +163,8 @@ class VoiceSession:
         session.on("error", self._on_error)
         session.on("agent_state_changed", self._on_state_changed)
         session.on("transcript", self._on_transcript)
+        session.on("tool_call_started", self._on_tool_call_started)
+        session.on("tool_call_ended", self._on_tool_call_ended)
 
     async def _finish(self) -> None:
         """Cancel everything, close the Voice Agents session, notify satellite."""
@@ -207,6 +212,12 @@ class VoiceSession:
             while True:
                 message = await self._ws.receive()
                 if message.get("type") == "websocket.disconnect":
+                    log.info(
+                        "session %s: satellite websocket disconnected (code=%s reason=%r)",
+                        self.session_id,
+                        message.get("code"),
+                        message.get("reason"),
+                    )
                     self._request_end("satellite_disconnected")
                     return
                 chunk = message.get("bytes")
@@ -236,6 +247,7 @@ class VoiceSession:
         except asyncio.CancelledError:
             raise
         except Exception:
+            log.exception("session %s: satellite receive failed", self.session_id)
             self._request_end("satellite_disconnected")
 
     async def _send_text(self, payload: str) -> bool:
@@ -249,7 +261,10 @@ class VoiceSession:
         try:
             await self._ws.send_bytes(payload)
             return True
-        except Exception:
+        except Exception as exc:
+            log.warning(
+                "session %s: satellite audio send failed: %s", self.session_id, exc
+            )
             self._request_end("satellite_disconnected")
             return False
 
@@ -281,9 +296,41 @@ class VoiceSession:
         if fatal:
             self._request_end("agent_error")
 
+    def _arm_follow_up_if_idle(self) -> None:
+        if (
+            not self._active_tool_calls
+            and not self._speaking
+            and self._agent_state in ("listening", "idle")
+            and not self._done.is_set()
+        ):
+            self._arm_follow_up()
+
+    def _on_tool_call_started(self, event: Any) -> None:
+        self._active_tool_calls.add(getattr(event, "id", ""))
+        self._cancel_follow_up()
+        log.info(
+            "session %s: tool %s started (%d active)",
+            self.session_id,
+            getattr(event, "name", "?"),
+            len(self._active_tool_calls),
+        )
+
+    def _on_tool_call_ended(self, event: Any) -> None:
+        self._active_tool_calls.discard(getattr(event, "id", ""))
+        log.info(
+            "session %s: tool %s ended (%d active, status=%s)",
+            self.session_id,
+            getattr(event, "name", "?"),
+            len(self._active_tool_calls),
+            getattr(event, "status", "?"),
+        )
+        self._arm_follow_up_if_idle()
+
     async def _on_state_changed(self, event: Any) -> None:
         new = getattr(event, "state", None)
         old = getattr(event, "old_state", None)
+        if new is not None:
+            self._agent_state = new
         log.debug(
             "session %s: agent state %s -> %s", self.session_id, old, new
         )
@@ -295,7 +342,7 @@ class VoiceSession:
             # Assistant stopped speaking (normal end or interrupt).
             self._speaking = False
             if not self._interrupted and new in ("listening", "idle"):
-                self._arm_follow_up()
+                self._arm_follow_up_if_idle()
         if new == "thinking":
             # Proxy for turn end: user finished speaking, agent starts working.
             self._turn_end_time = time.monotonic()

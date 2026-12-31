@@ -191,7 +191,7 @@ externe `va_bridge`-Komponente lädt der Builder zur Compile-Zeit von GitHub.
    | `voice_assistant_repo` / `voice_assistant_ref` | Git-Quelle der lokalen Packages und Komponente | siehe Datei |
    | `respeaker_lite_ref` | Einheitliche ReSpeaker-Referenz für Core, Hardware, LEDs, Komponenten und DSP-Firmware | `2026.12.6` |
    | `bridge_url` | WebSocket-Endpunkt der Bridge | `ws://192.168.1.10:8000/api/ws` |
-   | `bridge_token` | Shared Token (wie `SATELLITE_AUTH_TOKEN`) | leer |
+   | `bridge_token` | Shared Token wie `SATELLITE_AUTH_TOKEN`; Übertragung als `Authorization: Bearer …` | leer |
    | `api_port` | Native ESPHome-API, separat von der Bridge | `6053` |
    | `wake_word_model` / `wake_word_id` | Start-Wake-Word-Modell und zugehörige ID | Okay Nabu / `okay_nabu` |
    | `stop_wake_word_model` / `stop_wake_word_probability_cutoff` | Internes Stop-Modell nur bei Pending/aktiver Session; konservativer Cutoff | Stop / `0.95` |
@@ -352,11 +352,11 @@ Studio-Agenten.
 | `BRIDGE_PORT` | nein | `8000` | Publishter Host-Port (Compose) |
 | `SATELLITE_SAMPLE_RATE` | nein | `16000` | Uplink-Rate (muss zur Firmware passen); Bridge resampelt nach 48 kHz |
 | `SATELLITE_DOWNLINK_SAMPLE_RATE` | nein | `24000` | Downlink-Rate; `session_start` prüft sie gegen `tts_sample_rate` der Firmware; eine Abweichung bricht die Session mit klarer Log-Meldung ab |
-| `SATELLITE_AUTH_TOKEN` | nein | leer | Shared Token; Satellit via `?token=` |
-| `FOLLOW_UP_TIMEOUT_MS` | nein | `8000` | Follow-up-Fenster (pro Session vom Satellit überschreibbar) |
+| `SATELLITE_AUTH_TOKEN` | nein | leer | Shared Token; Satellit via `Authorization: Bearer …`; Legacy-`?token=` nur für die Migration und in Logs redigiert |
+| `FOLLOW_UP_TIMEOUT_MS` | nein | `8000` | Follow-up-Fenster nach der finalen Antwort; aktive Tool-/MCP-Aufrufe pausieren den Timer (pro Session vom Satellit überschreibbar) |
 | `MAX_SESSION_DURATION_MS` | nein | `120000` | Hartes Session-Budget |
 | `BARGE_IN` | nein | `false` | `true` = `turn.allow_interruptions` des Agenten erben und Transkript-Barge-in erlauben; `false` = Unterbrechungen sperren und Antwort-Audio nicht durch Transkripte kürzen. Eine vorhandene `.env` mit `BARGE_IN=true` explizit auf `false` umstellen. |
-| `LOG_LEVEL` | nein | `INFO` | `DEBUG`/`INFO`/`WARNING`/`ERROR`/`CRITICAL` — Groß-/Kleinschreibung egal |
+| `LOG_LEVEL` | nein | `INFO` | `DEBUG`/`INFO`/`WARNING`/`ERROR`/`CRITICAL`; Query-/Bearer-Secrets werden redigiert, bekannte LiveKit-Stream-Infos und Healthcheck-Zugriffe gefiltert |
 | `TURN_PORT` / `TURN_REALM` / `TURN_USER` / `TURN_PASSWORD` | nein | siehe `.env.example` | coturn (nur WebRTC-Roadmap, Profil `turn`) |
 
 ## Netzwerk / Firewall zwischen den Zonen
@@ -430,7 +430,8 @@ python3 firmware/tests/host/run.py --sanitize
 Sie kompilieren die echte `va_bridge.cpp` gegen Host-Stubs und prüfen unter
 anderem Speaker-Restart, verlustfreies Audio-Requeue, die Sample-Rate-Prüfung,
 aufgeschobenen WebSocket-Cleanup, den Reconnect nach einem anfänglichen
-Verbindungsfehler und das Ignorieren veralteter Client-Events.
+Verbindungsfehler, das Ignorieren veralteter Client-Events und die
+Authorization-Header-Authentifizierung ohne Token in der URL.
 `--sanitize` aktiviert AddressSanitizer und UndefinedBehaviorSanitizer.
 
 **Firmware statisch prüfen**: YAML-Syntax, Package-Reihenfolge, eindeutige IDs,
@@ -453,14 +454,21 @@ der Hardwaretest bleiben offene Abnahmeschritte.
    Vergleich kann Barge-in auf beiden Seiten ausdrücklich aktiviert werden:
    Dann stoppt ein User-Transkript die Antwort serverseitig, die Bridge sendet
    `barge_in` und verwirft restliche Chunks bis zur nächsten Sprechphase.
-4. **Gesprächsende**: Nach `follow_up_timeout_ms` ohne neue Sprache
-   Closing-Log `metric session_end reason=follow_up_timeout ...`; WebSocket
-   und Voice-Agents-Session sind geschlossen (Session in der Studio-Session-
+4. **Gesprächsende**: Nach der finalen Antwort und `follow_up_timeout_ms`
+   ohne neue Sprache oder aktive Tool-Calls erscheint
+   `metric session_end reason=follow_up_timeout ...`; WebSocket und
+   Voice-Agents-Session sind geschlossen (Session in der Studio-Session-
    Übersicht beendet, `active_sessions` im `/health` zurück auf 0).
-5. **Fehlerfall**: Falsche Agent-ID/API-Key → klare Log-Meldung beim Start,
+5. **Tools/MCP**: Bei einer Antwort mit angekündigten Schritten müssen
+   `tool ... started` und später `tool ... ended` im Bridge-Log erscheinen.
+   Während aktiver Aufrufe darf kein `follow_up_timeout` ausgelöst werden.
+   Erst nach dem letzten Tool-Ergebnis und der finalen Agent-Antwort startet
+   das Follow-up-Fenster erneut; `MAX_SESSION_DURATION_MS` bleibt als hartes
+   Limit wirksam.
+6. **Fehlerfall**: Falsche Agent-ID/API-Key → klare Log-Meldung beim Start,
    `/health` zeigt `agent_reachable: false`, Satellit bekommt `error` +
    `end: agent_unreachable` — kein Container-Crash.
-6. **Stability**: Ist die Bridge beim Wake Word nicht erreichbar, muss der
+7. **Stability**: Ist die Bridge beim Wake Word nicht erreichbar, muss der
    Satellit `websocket disconnected` und `reconnecting in ... ms` protokollieren,
    den pending Verbindungsaufbau mit Exponential-Backoff wiederholen und dabei
    nicht abstürzen. Die Bridge Phase zeigt währenddessen `connecting`; nach
@@ -473,9 +481,11 @@ der Hardwaretest bleiben offene Abnahmeschritte.
 ## Satellit↔Bridge-Protokoll
 
 Eine WebSocket-Verbindung pro Gespräch (pro Wake-Word-Event), Endpunkt
-`/api/ws` (optional `?token=...`). Das Transportprotokoll bleibt unverändert;
-die Firmware-Packages wurden lediglich um die native HA-API und nicht-Voice-
-Entitäten ergänzt.
+`/api/ws`. Die Authentifizierung erfolgt über
+`Authorization: Bearer <bridge_token>`; Legacy-`?token=` wird während der
+Migration akzeptiert und in Logs redigiert. Das Audioprotokoll bleibt
+unverändert; die Firmware-Packages wurden lediglich um die native HA-API und
+nicht-Voice-Entitäten ergänzt.
 
 | Richtung | Typ | Inhalt |
 |---|---|---|
@@ -491,8 +501,11 @@ Audio Interface) → Audio fließt (Satellit-PCM wird auf das 48-kHz-SDK-Format
 resampelt, Agenten-Audio zurück auf die Downlink-Rate) →
 `agent_state_changed`-Events treiben die LED-Phasen
 (listening/thinking/speaking) → Agenten-Audio wird nur während "speaking"
-weitergereicht. Nur bei aktiviertem Barge-in führt ein User-Transkript während
-"speaking" zu `barge_in` und verworfenen Chunks; die Unterbrechung selbst
+weitergereicht. `tool_call_started`/`tool_call_ended` pausieren den
+Follow-up-Timer während aktiver Tool-/MCP-Aufrufe; er startet erst bei
+`listening`/`idle` ohne aktive Tools erneut. Nur bei aktiviertem Barge-in führt
+ein User-Transkript während "speaking" zu `barge_in` und verworfenen Chunks;
+die Unterbrechung selbst
 übernimmt dann die Turn-Konfiguration (`turn.allow_interruptions`). Bei
 `BARGE_IN=false` setzt die Bridge diese Option explizit auf `false` und der
 Transcript-Handler löst keinen Playback-Abbruch aus. „Stop“ oder der HA-Button

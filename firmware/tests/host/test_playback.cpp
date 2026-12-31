@@ -229,12 +229,24 @@ static void test_stale_disconnect_is_ignored() {
   require(!fake_has_timeout("va_bridge_reconnect"), "stale client scheduled an unwanted reconnect");
 }
 
+static void test_connect_uses_authorization_header() {
+  fake_reset_scheduler();
+  fake_reset_ws();
+  TestBridge bridge;
+  bridge.set_url("ws://bridge.local/api/ws");
+  bridge.set_token("test-token");
+  bridge.connect_();
+  require(fake_ws_last_uri == "ws://bridge.local/api/ws", "websocket uri contains credentials or was changed");
+  require(fake_ws_last_headers == "Authorization: Bearer test-token\r\n", "authorization header is missing or malformed");
+}
+
 static void test_connect_disables_internal_reconnect() {
   fake_reset_scheduler();
   fake_reset_ws();
   TestBridge bridge;
   bridge.connect_();
   require(fake_ws_last_config.disable_auto_reconnect, "internal websocket reconnect conflicts with bridge backoff");
+  require(fake_ws_last_headers.empty(), "empty token produced an authorization header");
 }
 
 int main() {
@@ -248,8 +260,9 @@ int main() {
     test_disconnect_defers_cleanup_and_retries_pending();
     test_end_message_defers_cleanup();
     test_stale_disconnect_is_ignored();
+    test_connect_uses_authorization_header();
     test_connect_disables_internal_reconnect();
-    std::cout << "va_bridge host tests passed (JSON, retry, session_start, flush, wrap, prebuffer, cleanup, reconnect)\n";
+    std::cout << "va_bridge host tests passed (JSON, retry, session_start, flush, wrap, prebuffer, cleanup, reconnect, auth)\n";
     return 0;
   } catch (const std::exception &err) {
     std::cerr << "FAIL: " << err.what() << '\n';

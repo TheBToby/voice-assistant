@@ -10,6 +10,7 @@ gating, barge-in, follow-up/max-duration timeouts and clean cleanup.
 import asyncio
 import inspect
 import json
+import logging
 import time
 import types
 from collections import defaultdict
@@ -232,6 +233,51 @@ async def test_full_turn_pipeline_and_follow_up_timeout():
 
 
 @pytest.mark.asyncio
+async def test_tool_calls_pause_follow_up_until_final_response(caplog):
+    caplog.set_level(logging.INFO, logger="bridge.session")
+    client = FakeClient()
+    settings = make_settings(follow_up_timeout_ms=80)
+    ws = FakeWS(incoming=[])
+    task, session, agent = await start_connected(ws, settings, client)
+
+    await agent.emit("agent_state_changed", ev(state="speaking", old_state="thinking"))
+    await agent.emit("agent_state_changed", ev(state="listening", old_state="speaking"))
+    await agent.emit(
+        "tool_call_started", ev(id="tool-1", name="home_assistant")
+    )
+    await asyncio.sleep(0.12)
+    assert not task.done(), "session ended while the first tool call was active"
+
+    await agent.emit(
+        "tool_call_ended",
+        ev(id="tool-1", name="home_assistant", status="done"),
+    )
+    await agent.emit("agent_state_changed", ev(state="speaking", old_state="listening"))
+    await agent.emit(
+        "tool_call_started", ev(id="tool-2", name="home_assistant")
+    )
+    await agent.emit("agent_state_changed", ev(state="listening", old_state="speaking"))
+    await asyncio.sleep(0.12)
+    assert not task.done(), "session ended while the second tool call was active"
+
+    await agent.emit(
+        "tool_call_ended",
+        ev(id="tool-2", name="home_assistant", status="done"),
+    )
+    await agent.emit("agent_state_changed", ev(state="speaking", old_state="listening"))
+    await agent.emit("agent_state_changed", ev(state="listening", old_state="speaking"))
+    await asyncio.wait_for(task, timeout=2)
+    assert sent_end_reason(ws) == "follow_up_timeout"
+    assert agent.closed
+    messages = [record.getMessage() for record in caplog.records]
+    assert any("tool home_assistant started (1 active)" in message for message in messages)
+    assert any(
+        "tool home_assistant ended (0 active, status=done)" in message
+        for message in messages
+    )
+
+
+@pytest.mark.asyncio
 async def test_barge_in_interrupts_playback():
     client = FakeClient()
     settings = make_settings(follow_up_timeout_ms=5000, barge_in=True)
@@ -296,14 +342,21 @@ async def test_barge_in_disabled_preserves_playback():
 
 
 @pytest.mark.asyncio
-async def test_satellite_disconnect_closes_everything():
+async def test_satellite_disconnect_closes_everything(caplog):
     client = FakeClient()
     settings = make_settings()
-    ws = FakeWS(incoming=[None])  # immediate disconnect
+    ws = FakeWS(
+        incoming=[
+            {"type": "websocket.disconnect", "code": 1006, "reason": "test loss"}
+        ]
+    )
     task, session = run_session(ws, settings, client)
-    await asyncio.wait_for(task, timeout=2)
+    with caplog.at_level(logging.INFO, logger="bridge.session"):
+        await asyncio.wait_for(task, timeout=2)
     assert sent_end_reason(ws) == "satellite_disconnected"
     assert client.audio.sessions.session.closed
+    assert "code=1006" in caplog.text
+    assert "test loss" in caplog.text
 
 
 @pytest.mark.asyncio
