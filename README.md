@@ -419,8 +419,10 @@ python3 firmware/tests/host/run.py --sanitize
 ```
 
 Sie kompilieren die echte `va_bridge.cpp` gegen Host-Stubs und prüfen unter
-anderem Speaker-Restart, verlustfreies Audio-Requeue und die Sample-Rate-
-Prüfung. `--sanitize` aktiviert AddressSanitizer und UndefinedBehaviorSanitizer.
+anderem Speaker-Restart, verlustfreies Audio-Requeue, die Sample-Rate-Prüfung,
+aufgeschobenen WebSocket-Cleanup und den Reconnect nach einem anfänglichen
+Verbindungsfehler. `--sanitize` aktiviert AddressSanitizer und
+UndefinedBehaviorSanitizer.
 
 **Firmware statisch prüfen**: YAML-Syntax, Package-Reihenfolge, eindeutige IDs,
 vorhandene referenzierte Hardware-IDs und das Fehlen verbotener
@@ -449,10 +451,14 @@ der Hardwaretest bleiben offene Abnahmeschritte.
 5. **Fehlerfall**: Falsche Agent-ID/API-Key → klare Log-Meldung beim Start,
    `/health` zeigt `agent_reachable: false`, Satellit bekommt `error` +
    `end: agent_unreachable` — kein Container-Crash.
-6. **Stability**: WiFi aus → LED Fehlerzustand (rot blinkend); WiFi an →
-   automatischer Reconnect mit Exponential-Backoff; kein Crash bei
-   abgebrochener Verbindung. Erneuter Verbindungsaufbau erst beim nächsten
-   Wake-Word-Event.
+6. **Stability**: Ist die Bridge beim Wake Word nicht erreichbar, muss der
+   Satellit `websocket disconnected` und `reconnecting in ... ms` protokollieren,
+   den pending Verbindungsaufbau mit Exponential-Backoff wiederholen und dabei
+   nicht abstürzen. Nach fünf erfolglosen Wiederholungen erscheint der
+   Fehlerzustand. Auch eine aufgebaute Session wird nach Verbindungsverlust mit
+   Backoff neu gestartet; lokaler Stop und bridge-seitiges `end` lösen dagegen
+   keinen Reconnect aus. WiFi aus → LED Fehlerzustand (rot blinkend); WiFi an →
+   automatischer Reconnect ohne Crash.
 
 ## Satellit↔Bridge-Protokoll
 

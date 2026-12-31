@@ -45,6 +45,8 @@ class TestBridge final : public VaBridge {
   ~TestBridge() { delete[] this->audio_buf_; }
   void use_speaker(FakeSpeaker *speaker) { this->speaker_ = speaker; }
   void set_streaming(bool value) { this->streaming_ = value; }
+  void set_start_pending(bool value) { this->start_pending_ = value; }
+  void set_ws_handle(void *handle) { this->ws_handle_ = handle; }
   void set_head(size_t value) { this->audio_head_ = value; }
   size_t head() const { return this->audio_head_; }
   size_t fill() const { return this->audio_fill_; }
@@ -53,6 +55,7 @@ class TestBridge final : public VaBridge {
   using VaBridge::drain_audio_;
   using VaBridge::flush_playback_;
   using VaBridge::handle_text_message_;
+  using VaBridge::connect_;
   void push(const std::vector<uint8_t> &data) {
     this->ring_push_(this->audio_buf_, kAudioBufBytes, &this->audio_head_, &this->audio_fill_,
                      &this->audio_mux_, data.data(), data.size());
@@ -160,6 +163,56 @@ static void test_first_byte_deadline_is_stable() {
   require(bridge.first_byte_ms() == 1000, "later chunks reset prebuffer deadline");
 }
 
+static void test_disconnect_defers_cleanup_and_retries_pending() {
+  fake_reset_scheduler();
+  fake_reset_ws();
+  TestBridge bridge;
+  bridge.set_ws_handle(reinterpret_cast<void *>(0x1));
+  bridge.set_start_pending(true);
+  fake_ws_event_active = true;
+  bridge.on_ws_event(WEBSOCKET_EVENT_DISCONNECTED, nullptr);
+  fake_ws_event_active = false;
+  require(fake_ws_cleanup_violations == 0, "disconnect cleaned up the client inside its event callback");
+  require(fake_ws_stop_calls == 0 && fake_ws_destroy_calls == 0, "disconnect did not defer client cleanup");
+  require(fake_deferred_callbacks.size() == 1, "disconnect did not queue exactly one cleanup");
+  require(fake_has_timeout("va_bridge_reconnect"), "initial pending connection was not retried");
+  require(bridge.is_session_active(), "pending session was cancelled by a retryable disconnect");
+  fake_run_deferred();
+  require(fake_ws_stop_calls == 1 && fake_ws_destroy_calls == 1, "deferred disconnect cleanup did not run");
+  require(fake_ws_cleanup_violations == 0, "deferred cleanup ran in the websocket callback context");
+  require(fake_has_timeout("va_bridge_reconnect"), "deferred cleanup cancelled the pending reconnect");
+}
+
+static void test_end_message_defers_cleanup() {
+  fake_reset_scheduler();
+  fake_reset_ws();
+  TestBridge bridge;
+  bridge.set_ws_handle(reinterpret_cast<void *>(0x1));
+  bridge.set_streaming(true);
+  std::string message = R"({"type":"end","reason":"done"})";
+  esp_websocket_event_data_t event{WS_TRANSPORT_OPCODES_TEXT, message.size(), message.size(), 0,
+                                   reinterpret_cast<uint8_t *>(message.data())};
+  fake_ws_event_active = true;
+  bridge.on_ws_event(WEBSOCKET_EVENT_DATA, &event);
+  fake_ws_event_active = false;
+  require(fake_ws_cleanup_violations == 0, "end message stopped the client inside its event callback");
+  require(fake_ws_stop_calls == 0 && fake_ws_destroy_calls == 0, "end message did not defer client cleanup");
+  require(!bridge.is_streaming(), "end message left streaming active");
+  require(fake_deferred_callbacks.size() == 1, "end message did not queue exactly one cleanup");
+  require(!fake_has_timeout("va_bridge_reconnect"), "end message scheduled an unwanted reconnect");
+  fake_run_deferred();
+  require(fake_ws_stop_calls == 1 && fake_ws_destroy_calls == 1, "deferred end cleanup did not run");
+  require(fake_ws_cleanup_violations == 0, "deferred end cleanup ran in the websocket callback context");
+}
+
+static void test_connect_disables_internal_reconnect() {
+  fake_reset_scheduler();
+  fake_reset_ws();
+  TestBridge bridge;
+  bridge.connect_();
+  require(fake_ws_last_config.disable_auto_reconnect, "internal websocket reconnect conflicts with bridge backoff");
+}
+
 int main() {
   try {
     test_json_control_parsing();
@@ -168,7 +221,10 @@ int main() {
     test_flush_waits_for_next_audio();
     test_requeue_wraps_without_loss();
     test_first_byte_deadline_is_stable();
-    std::cout << "va_bridge host tests passed (JSON, retry, session_start, flush, wrap, prebuffer)\n";
+    test_disconnect_defers_cleanup_and_retries_pending();
+    test_end_message_defers_cleanup();
+    test_connect_disables_internal_reconnect();
+    std::cout << "va_bridge host tests passed (JSON, retry, session_start, flush, wrap, prebuffer, cleanup, reconnect)\n";
     return 0;
   } catch (const std::exception &err) {
     std::cerr << "FAIL: " << err.what() << '\n';

@@ -249,7 +249,7 @@ void VaBridge::connect_() {
   cfg.uri = uri.c_str();
   cfg.buffer_size = 2048;
   cfg.task_stack = 6144;
-  cfg.reconnect_timeout_ms = 0;  // we do our own backoff
+  cfg.disable_auto_reconnect = true;
   cfg.network_timeout_ms = 10000;
 
   esp_websocket_client_handle_t client = esp_websocket_client_init(&cfg);
@@ -274,8 +274,10 @@ void VaBridge::close_ws_() {
   this->ws_handle_ = nullptr;
   this->ws_connected_ = false;
   if (client != nullptr) {
-    esp_websocket_client_stop(client);
-    esp_websocket_client_destroy(client);
+    this->defer([client]() {
+      esp_websocket_client_stop(client);
+      esp_websocket_client_destroy(client);
+    });
   }
 }
 
@@ -316,12 +318,8 @@ void VaBridge::on_ws_event(int32_t event_id, void *event_data) {
     case WEBSOCKET_EVENT_DISCONNECTED: {
       ESP_LOGW(TAG, "websocket disconnected");
       bool was_streaming = this->streaming_;
-      this->ws_connected_ = false;
-      auto *client = static_cast<esp_websocket_client_handle_t>(this->ws_handle_);
-      this->ws_handle_ = nullptr;
-      if (client != nullptr) {
-        esp_websocket_client_destroy(client);
-      }
+      bool retry = was_streaming || this->start_pending_;
+      this->close_ws_();
       if (was_streaming) {
         // Unexpected loss mid-conversation: the bridge has already closed its
         // Mistral session. Report the error, then reconnect with backoff; the
@@ -334,6 +332,9 @@ void VaBridge::on_ws_event(int32_t event_id, void *event_data) {
         for (auto *t : this->end_triggers_) {
           t->trigger(std::string("connection_lost"));
         }
+      }
+      if (retry) {
+        this->start_pending_ = true;
         this->schedule_reconnect_();
       }
       break;

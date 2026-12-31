@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -27,6 +28,20 @@ inline BaseType_t xSemaphoreTake(SemaphoreHandle_t, TickType_t) { return pdTRUE;
 inline BaseType_t xSemaphoreGive(SemaphoreHandle_t) { return pdTRUE; }
 inline uint32_t fake_millis = 0;
 inline uint32_t millis() { return fake_millis; }
+inline std::vector<std::function<void()>> fake_deferred_callbacks;
+inline std::vector<std::string> fake_timeout_names;
+inline void fake_reset_scheduler() {
+  fake_deferred_callbacks.clear();
+  fake_timeout_names.clear();
+}
+inline void fake_run_deferred() {
+  auto callbacks = std::move(fake_deferred_callbacks);
+  fake_deferred_callbacks.clear();
+  for (auto &callback : callbacks) callback();
+}
+inline bool fake_has_timeout(const std::string &name) {
+  return std::find(fake_timeout_names.begin(), fake_timeout_names.end(), name) != fake_timeout_names.end();
+}
 #define YESNO(value) ((value) ? "YES" : "NO")
 #define ESP_LOGE(...) ((void) 0)
 #define ESP_LOGW(...) ((void) 0)
@@ -57,8 +72,17 @@ class Component {
   virtual void dump_config() {}
   virtual float get_setup_priority() const { return 0.0f; }
   void mark_failed() {}
-  void cancel_timeout(const std::string &) {}
-  template<typename F> void set_timeout(const std::string &, uint32_t, F &&) {}
+  void cancel_timeout(const std::string &name) {
+    fake_timeout_names.erase(std::remove(fake_timeout_names.begin(), fake_timeout_names.end(), name),
+                             fake_timeout_names.end());
+  }
+  template<typename F> void set_timeout(const std::string &name, uint32_t, F &&) {
+    this->cancel_timeout(name);
+    fake_timeout_names.push_back(name);
+  }
+  template<typename F> void defer(F &&f) {
+    fake_deferred_callbacks.emplace_back(std::forward<F>(f));
+  }
 };
 template<typename... Ts> class Trigger {
  public:
@@ -109,6 +133,7 @@ struct esp_websocket_client_config_t {
   int task_stack;
   int reconnect_timeout_ms;
   int network_timeout_ms;
+  bool disable_auto_reconnect;
 };
 struct esp_websocket_event_data_t {
   int op_code;
@@ -125,11 +150,34 @@ static constexpr int WEBSOCKET_EVENT_ERROR = 4;
 static constexpr int WS_TRANSPORT_OPCODES_TEXT = 1;
 static constexpr int WS_TRANSPORT_OPCODES_BINARY = 2;
 using WebSocketEventHandler = void (*)(void *, esp_event_base_t, int32_t, void *);
-inline esp_websocket_client_handle_t esp_websocket_client_init(const esp_websocket_client_config_t *) { return nullptr; }
+inline bool fake_ws_event_active = false;
+inline int fake_ws_stop_calls = 0;
+inline int fake_ws_destroy_calls = 0;
+inline int fake_ws_cleanup_violations = 0;
+inline esp_websocket_client_config_t fake_ws_last_config{};
+inline void fake_reset_ws() {
+  fake_ws_event_active = false;
+  fake_ws_stop_calls = 0;
+  fake_ws_destroy_calls = 0;
+  fake_ws_cleanup_violations = 0;
+  fake_ws_last_config = {};
+}
+inline esp_websocket_client_handle_t esp_websocket_client_init(const esp_websocket_client_config_t *config) {
+  fake_ws_last_config = *config;
+  return reinterpret_cast<esp_websocket_client_handle_t>(0x1);
+}
 inline int esp_websocket_register_events(esp_websocket_client_handle_t, int, WebSocketEventHandler, void *) { return 0; }
 inline int esp_websocket_client_start(esp_websocket_client_handle_t) { return 0; }
-inline int esp_websocket_client_stop(esp_websocket_client_handle_t) { return 0; }
-inline int esp_websocket_client_destroy(esp_websocket_client_handle_t) { return 0; }
+inline int esp_websocket_client_stop(esp_websocket_client_handle_t) {
+  fake_ws_stop_calls++;
+  if (fake_ws_event_active) fake_ws_cleanup_violations++;
+  return 0;
+}
+inline int esp_websocket_client_destroy(esp_websocket_client_handle_t) {
+  fake_ws_destroy_calls++;
+  if (fake_ws_event_active) fake_ws_cleanup_violations++;
+  return 0;
+}
 inline int esp_websocket_client_send_bin(esp_websocket_client_handle_t, const char *, int len, TickType_t) { return len; }
 inline int esp_websocket_client_send_text(esp_websocket_client_handle_t, const char *, int len, TickType_t) { return len; }
 #define MALLOC_CAP_SPIRAM 0
