@@ -264,7 +264,11 @@ bleiben dagegen direkt in `firmware/xvf3800-bridge.yaml` editierbar.
 4. „Okay Nabu“ sagen: Im ESPHome-Log müssen `starting session` und danach
    `websocket connected` erscheinen. Die Bridge öffnet erst jetzt die
    WebSocket-Verbindung; vor der Erkennung findet kein Audio-Streaming statt.
-   Ein zweites „Okay Nabu“ während der Session darf sie nicht beenden.
+   Vor dem Wake Word und nach dem Gesprächsende ist deshalb `idle` bei
+   getrennter WebSocket der Normalzustand. `not_ready` signalisiert fehlende
+   WiFi-/Initialisierungsbereitschaft, `connecting` einen laufenden
+   Verbindungsaufbau und `error` einen Bridge-/Verbindungsfehler. Ein zweites
+   „Okay Nabu“ während der Session darf sie nicht beenden.
 5. Eine Frage stellen: Die Mistral-Antwort muss hörbar sein. Im Firmware-Log
    müssen `session_start: tts_sample_rate=24000` und nach den ersten akzeptierten
    Audio-Bytes `playback started: 24000 Hz` erscheinen; die Bridge protokolliert

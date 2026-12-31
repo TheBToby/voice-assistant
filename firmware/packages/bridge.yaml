@@ -107,11 +107,14 @@ text_sensor:
     update_interval: 1s
     lambda: |-
       int p = id(voice_assistant_phase);
-      if (p == ${voice_assist_error_phase_id}) return std::string("error");
-      if (!id(bridge_va).is_connected()) {
-        if (id(bridge_va).is_session_active()) return std::string("connecting");
+      if (p == ${voice_assist_error_phase_id} || id(bridge_va).is_failed()) {
+        return std::string("error");
+      }
+      if (!id(wifi_id).is_connected() || id(init_in_progress)) {
         return std::string("not_ready");
       }
+      if (!id(bridge_va).is_session_active()) return std::string("idle");
+      if (!id(bridge_va).is_connected()) return std::string("connecting");
       if (p == ${voice_assist_idle_phase_id}) return std::string("idle");
       if (p == ${voice_assist_waiting_for_command_phase_id}) return std::string("waiting");
       if (p == ${voice_assist_listening_for_command_phase_id}) return std::string("listening");
